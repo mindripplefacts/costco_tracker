@@ -16,6 +16,7 @@
 | **Low** | Gate 3 / UAT | Remaining `<44px` tap targets (`Account`, `Sign in`, dismiss `X` buttons, `Try sample receipt`, `+ Add receipt`, `Taxable line`) | Raised to `min-h-[44px]` / `44×44` tap targets in `src/App.tsx` and `src/components/ReviewItems.tsx` |
 | **Low** | Gate 2 (Sec) | `firestore.rules` `isAuthenticated()` omits `request.auth.token.email_verified == true` (backend `requireAuth` already enforces it; rules never trust `email` claim and scope strictly to `uid`) | Accepted for v0.2.0 (`4/5` score passes gate); tighten in next rules update alongside Step 2 collections |
 | **Low** | Gate 2 (Sec) | Client SDK reads accept unexpired tokens up to 1h (unlike backend `verifyIdToken(idToken, true)` revocation check) | Accepted architectural trade-off while client reads remain enabled |
+| **High** | Gate 3 (Deploy) | Unanchored `src/` in `.gcloudignore` stripped `node_modules/*/src/` (e.g. `node_modules/debug/src/index.js`), crashing Cloud Run revision `costco-tracker-00003-tcp` at startup | Anchored root-only paths (`/src/`, `/docs/`, `/scripts/`, etc.) in `.gcloudignore` |
 
 ## Gate Results
 
