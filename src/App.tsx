@@ -3,15 +3,18 @@ import {
   Camera,
   CheckCircle2,
   ClipboardPaste,
+  Download,
   ExternalLink,
   LogIn,
-  LogOut,
   PlusCircle,
   ReceiptText,
+  Settings,
   Shield,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { Channel, InputMode, ParsedReceiptDraft, TrackedItemRecord } from '@core/types';
+import { getTodayIso } from '@core/eligibility';
 import {
   auth,
   isEmbeddedPreview,
@@ -22,18 +25,24 @@ import {
   type User,
 } from './lib/firebase';
 import {
+  deleteMyAccount,
   deleteTrackedItem,
+  exportMyData,
   fetchHealth,
+  fetchProfile,
   listTrackedItems,
   parseReceipt,
   saveReceipt,
+  updateProfile,
   type HealthResponse,
+  type UserProfile,
 } from './lib/api';
 import { ReceiptCropper } from './components/ReceiptCropper';
 import { ReviewItems } from './components/ReviewItems';
 
-type View = 'add' | 'tracked';
+type View = 'add' | 'tracked' | 'settings';
 type AddStep = 'choose' | 'crop' | 'review';
+type LegalDoc = 'privacy' | 'terms' | null;
 
 const SAMPLE_PASTE = `WHSE 1206
 12/28/2026
@@ -42,6 +51,13 @@ const SAMPLE_PASTE = `WHSE 1206
 1922924  BRITA PITCHER + 2 FILTERS  29.99 A
 0000371234 /1922924                  8.00-`;
 
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  return `${Date.now()}${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -49,22 +65,30 @@ export const App: React.FC = () => {
   const [showBrowserSignInLink, setShowBrowserSignInLink] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
   const [view, setView] = useState<View>('add');
   const [inputMode, setInputMode] = useState<InputMode>('paste');
   const [addStep, setAddStep] = useState<AddStep>('choose');
+  const [legalDoc, setLegalDoc] = useState<LegalDoc>(null);
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [pastedText, setPastedText] = useState('');
   const [hintChannel, setHintChannel] = useState<Channel>('warehouse');
+  const [channelEdited, setChannelEdited] = useState(false);
   const [hintWarehouseId, setHintWarehouseId] = useState('');
-  const [hintPurchaseDate, setHintPurchaseDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [hintPurchaseDate, setHintPurchaseDate] = useState(() => getTodayIso());
+  const [dateEdited, setDateEdited] = useState(false);
 
   const [draft, setDraft] = useState<ParsedReceiptDraft | null>(null);
+  const [draftKey, setDraftKey] = useState(0);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [tracked, setTracked] = useState<TrackedItemRecord[]>([]);
+  const [trackedError, setTrackedError] = useState<string | null>(null);
   const [loadingTracked, setLoadingTracked] = useState(false);
 
   useEffect(() => {
@@ -77,20 +101,37 @@ export const App: React.FC = () => {
       setAuthReady(true);
       if (nextUser) {
         loadTracked();
+        fetchProfile()
+          .then((p) => {
+            setProfile(p);
+            if (p.defaultWarehouseId && !hintWarehouseId) setHintWarehouseId(p.defaultWarehouseId);
+          })
+          .catch(() => null);
       } else {
         setTracked([]);
+        setProfile(null);
+        setTrackedError(null);
       }
     });
     return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [view, addStep]);
+
   const loadTracked = async () => {
+    if (!auth.currentUser) return;
     setLoadingTracked(true);
+    setTrackedError(null);
     try {
       const res = await listTrackedItems();
-      setTracked(res.items);
+      if (auth.currentUser) setTracked(res.items);
     } catch (err) {
-      console.error(err);
+      if (auth.currentUser) {
+        setTrackedError(err instanceof Error ? err.message : 'Could not load your tracked items.');
+      }
     } finally {
       setLoadingTracked(false);
     }
@@ -117,7 +158,7 @@ export const App: React.FC = () => {
       ) {
         setShowBrowserSignInLink(true);
       }
-      setAuthNotice('Google Sign-In could not complete here. You can open the app in your browser tab to continue.');
+      setAuthNotice('Google Sign-In could not complete here. Open the app in a normal browser tab to continue.');
       return null;
     }
   };
@@ -125,10 +166,23 @@ export const App: React.FC = () => {
   const handleFileChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
     setErrorMsg(null);
     const f = e.target.files?.[0];
+    // Always reset input so the same file can be re-selected after cancel
+    e.target.value = '';
     if (!f) return;
+    if (f.size > 20 * 1024 * 1024) {
+      setErrorMsg('Photo is larger than 20 MB. Try taking a standard-resolution photo.');
+      return;
+    }
     setSelectedFile(f);
     setInputMode('camera');
     setAddStep('crop');
+  };
+
+  const openDraftReview = (nextDraft: ParsedReceiptDraft) => {
+    setDraft(nextDraft);
+    setDraftKey((k) => k + 1);
+    setIdempotencyKey(generateIdempotencyKey());
+    setAddStep('review');
   };
 
   const handleParseCroppedImage = async (redactedJpegDataUrl: string) => {
@@ -141,12 +195,13 @@ export const App: React.FC = () => {
     try {
       const res = await parseReceipt({
         imageDataUrl: redactedJpegDataUrl,
-        hintChannel,
+        hintChannel: channelEdited ? hintChannel : undefined,
         hintWarehouseId: /^\d{1,6}$/.test(hintWarehouseId) ? hintWarehouseId : undefined,
-        hintPurchaseDate,
+        hintPurchaseDate: dateEdited ? hintPurchaseDate : undefined,
       });
-      setDraft(res.draft);
-      setAddStep('review');
+      // Release unredacted local File immediately after parsing completes
+      setSelectedFile(null);
+      openDraftReview(res.draft);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not parse receipt image.');
     } finally {
@@ -168,13 +223,12 @@ export const App: React.FC = () => {
     try {
       const res = await parseReceipt({
         pastedText,
-        hintChannel,
+        hintChannel: channelEdited ? hintChannel : undefined,
         hintWarehouseId: /^\d{1,6}$/.test(hintWarehouseId) ? hintWarehouseId : undefined,
-        hintPurchaseDate,
+        hintPurchaseDate: dateEdited ? hintPurchaseDate : undefined,
       });
-      setDraft(res.draft);
       setInputMode('paste');
-      setAddStep('review');
+      openDraftReview(res.draft);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not parse pasted text.');
     } finally {
@@ -186,9 +240,9 @@ export const App: React.FC = () => {
     setErrorMsg(null);
     setStatusMsg(null);
     setInputMode('manual');
-    setDraft({
+    openDraftReview({
       channel: hintChannel,
-      warehouseId: hintWarehouseId || null,
+      warehouseId: hintChannel === 'online' ? null : hintWarehouseId || null,
       zipCode: null,
       purchaseDate: hintPurchaseDate,
       subtotal: null,
@@ -207,7 +261,6 @@ export const App: React.FC = () => {
       extractor: 'manual',
       scrubbedFields: 0,
     });
-    setAddStep('review');
   };
 
   const handleSaveReceipt = async (payload: {
@@ -228,9 +281,10 @@ export const App: React.FC = () => {
       const res = await saveReceipt({
         ...payload,
         inputMode,
+        idempotencyKey,
       });
       setStatusMsg(
-        `Saved ${res.items.length} item${res.items.length === 1 ? '' : 's'} — 30-day price tracking window ends ${res.items[0]?.eligibleUntil}.`
+        `Saved ${res.items.length} item${res.items.length === 1 ? '' : 's'} — 30-day window ends ${res.items[0]?.eligibleUntil}.`
       );
       setDraft(null);
       setSelectedFile(null);
@@ -245,24 +299,85 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleDeleteItem = async (id: string) => {
+  const handleDeleteItem = async (item: TrackedItemRecord) => {
+    if (deletingId) return;
+    if (!window.confirm(`Remove "${item.name}" from tracking?`)) return;
+    setDeletingId(item.id);
+    setErrorMsg(null);
     try {
-      await deleteTrackedItem(id);
-      setTracked((prev) => prev.filter((it) => it.id !== id));
+      await deleteTrackedItem(item.id);
+      setTracked((prev) => prev.filter((it) => it.id !== item.id));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete item.');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to remove item.');
+    } finally {
+      setDeletingId(null);
     }
+  };
+
+  const handleToggleEmailAlerts = async (enabled: boolean) => {
+    setErrorMsg(null);
+    try {
+      const next = await updateProfile({ emailAlertsEnabled: enabled });
+      setProfile(next);
+      setStatusMsg(enabled ? 'Email drop alerts enabled.' : 'Email drop alerts paused.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update alert preference.');
+    }
+  };
+
+  const handleExportData = async () => {
+    setErrorMsg(null);
+    try {
+      const data = await exportMyData();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'receipt-price-tracker-export.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export data.');
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!window.confirm('Permanently delete your account, all receipts, tracked items, and alerts? This cannot be undone.')) {
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await deleteMyAccount();
+      await signOutUser();
+      setStatusMsg('Your account and all saved data have been permanently deleted.');
+      setView('add');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not delete account.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const switchView = (next: View) => {
+    setView(next);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (next === 'tracked' && user) loadTracked();
   };
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       <header className="sticky top-0 z-20 bg-slate-900 text-white pt-safe shadow-sm">
-        <div className="max-w-3xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
+        <div className="max-w-3xl mx-auto px-4 py-2.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <img src="/icon.svg" alt="" className="w-8 h-8 rounded-lg shrink-0" />
-            <div className="truncate">
-              <h1 className="text-base font-bold leading-tight truncate">Receipt Price Tracker</h1>
-              <p className="text-[11px] text-slate-300 leading-tight">30-day Costco price adjustment watch</p>
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-bold leading-tight truncate">Receipt Price Tracker</h1>
+              <p className="text-[11px] text-slate-300 leading-tight truncate">
+                <span className="sm:hidden">30-day price watch</span>
+                <span className="hidden sm:inline">30-day Costco price adjustment watch</span>
+              </p>
             </div>
           </div>
 
@@ -271,21 +386,21 @@ export const App: React.FC = () => {
               {user ? (
                 <button
                   type="button"
-                  onClick={() => signOutUser()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium"
+                  onClick={() => switchView('settings')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">{user.email?.split('@')[0]}</span>
-                  <span className="sm:hidden">Sign out</span>
+                  <Settings className="w-4 h-4" />
+                  Account
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={() => ensureSignedIn()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold"
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold whitespace-nowrap"
                 >
-                  <LogIn className="w-3.5 h-3.5" />
-                  Sign in with Google
+                  <LogIn className="w-4 h-4" />
+                  <span className="sm:hidden">Sign in</span>
+                  <span className="hidden sm:inline">Sign in with Google</span>
                 </button>
               )}
             </div>
@@ -293,10 +408,15 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className="flex-1 max-w-3xl w-full mx-auto px-4 py-5 pb-24 space-y-4">
+      <main className="flex-1 max-w-3xl w-full mx-auto px-4 py-5 pb-28 space-y-4">
         {authNotice && (
           <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
-            <p>{authNotice}</p>
+            <div className="flex justify-between gap-2">
+              <p>{authNotice}</p>
+              <button type="button" aria-label="Dismiss" onClick={() => setAuthNotice(null)} className="p-1 shrink-0">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
             {showBrowserSignInLink && (
               <a
                 href={normalizeLocalhostUrl()}
@@ -312,15 +432,23 @@ export const App: React.FC = () => {
         )}
 
         {statusMsg && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900 flex gap-2">
-            <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600" />
-            <span>{statusMsg}</span>
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900 flex items-start justify-between gap-2">
+            <div className="flex gap-2">
+              <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600" />
+              <span>{statusMsg}</span>
+            </div>
+            <button type="button" aria-label="Dismiss" onClick={() => setStatusMsg(null)} className="p-1 shrink-0">
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 
         {errorMsg && (
-          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
-            {errorMsg}
+          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800 flex items-start justify-between gap-2">
+            <span>{errorMsg}</span>
+            <button type="button" aria-label="Dismiss" onClick={() => setErrorMsg(null)} className="p-1 shrink-0">
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 
@@ -332,7 +460,7 @@ export const App: React.FC = () => {
                 <div>
                   <h2 className="text-base font-bold text-slate-900">Add a Costco receipt</h2>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Photos are cropped &amp; blacked out on your device before scanning, never stored, and stripped of member/card numbers.
+                    Photos are cropped &amp; blacked out manually on your device before scanning, processed in memory, and never stored. Paste/Type mode sends zero images.
                   </p>
                 </div>
               </div>
@@ -342,10 +470,13 @@ export const App: React.FC = () => {
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Channel</label>
                   <select
                     value={hintChannel}
-                    onChange={(e) => setHintChannel(e.target.value as Channel)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 bg-white"
+                    onChange={(e) => {
+                      setHintChannel(e.target.value as Channel);
+                      setChannelEdited(true);
+                    }}
+                    className="w-full h-[44px] rounded-lg border border-slate-300 px-3 bg-white"
                   >
-                    <option value="warehouse">In-warehouse purchase</option>
+                    <option value="warehouse">In-warehouse receipt</option>
                     <option value="online">Costco.com online order</option>
                   </select>
                 </div>
@@ -354,8 +485,11 @@ export const App: React.FC = () => {
                   <input
                     type="date"
                     value={hintPurchaseDate}
-                    onChange={(e) => setHintPurchaseDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                    onChange={(e) => {
+                      setHintPurchaseDate(e.target.value);
+                      setDateEdited(true);
+                    }}
+                    className="w-full h-[44px] rounded-lg border border-slate-300 px-3"
                   />
                 </div>
                 {hintChannel === 'warehouse' && (
@@ -366,10 +500,10 @@ export const App: React.FC = () => {
                     <input
                       type="text"
                       inputMode="numeric"
-                      placeholder="e.g. 1206 for Apex, NC or 645 for Raleigh, NC"
+                      placeholder="e.g. 1206 (Apex) or 645 (Raleigh)"
                       value={hintWarehouseId}
                       onChange={(e) => setHintWarehouseId(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2"
+                      className="w-full h-[44px] rounded-lg border border-slate-300 px-3"
                     />
                   </div>
                 )}
@@ -378,22 +512,22 @@ export const App: React.FC = () => {
 
             {/* Option 1: Camera / Photo upload */}
             <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="font-semibold text-slate-900 flex items-center gap-2">
                   <Camera className="w-4 h-4 text-emerald-600" />
                   Scan receipt photo
                 </h3>
                 {health && !health.imageExtractorReady && (
-                  <span className="rounded-full bg-amber-100 text-amber-800 text-[11px] font-medium px-2.5 py-0.5">
-                    Photo scanner key pending
+                  <span className="rounded-full bg-amber-100 text-amber-800 text-[11px] font-medium px-2.5 py-0.5 whitespace-nowrap">
+                    Scanner key pending
                   </span>
                 )}
               </div>
               <p className="text-xs text-slate-600">
-                Take a photo or choose one from your library. You’ll crop and black out private lines on-device before anything is uploaded.
+                Take a photo or choose from your library. You’ll manually crop and black out private details before anything uploads.
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <label className="cursor-pointer py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold text-center flex items-center justify-center gap-2">
+                <label className="cursor-pointer min-h-[46px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold text-center flex items-center justify-center gap-2">
                   <Camera className="w-4 h-4" />
                   Take photo
                   <input
@@ -401,27 +535,30 @@ export const App: React.FC = () => {
                     accept="image/*"
                     capture="environment"
                     onChange={handleFileChosen}
-                    className="hidden"
+                    className="sr-only"
                   />
                 </label>
-                <label className="cursor-pointer py-3 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-medium text-center flex items-center justify-center gap-2">
+                <label className="cursor-pointer min-h-[46px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-medium text-center flex items-center justify-center gap-2">
                   Choose from library
-                  <input type="file" accept="image/*" onChange={handleFileChosen} className="hidden" />
+                  <input type="file" accept="image/*" onChange={handleFileChosen} className="sr-only" />
                 </label>
               </div>
             </section>
 
             {/* Option 2: Paste or Type receipt */}
             <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="font-semibold text-slate-900 flex items-center gap-2">
                   <ClipboardPaste className="w-4 h-4 text-emerald-600" />
                   Paste receipt text
                 </h3>
                 <button
                   type="button"
-                  onClick={() => setPastedText(SAMPLE_PASTE)}
-                  className="text-xs font-medium text-emerald-700 hover:underline"
+                  onClick={() => {
+                    setPastedText(SAMPLE_PASTE);
+                    setErrorMsg(null);
+                  }}
+                  className="min-h-[36px] px-2 text-xs font-semibold text-emerald-700 hover:underline"
                 >
                   Try sample receipt
                 </button>
@@ -438,14 +575,14 @@ export const App: React.FC = () => {
                   type="button"
                   disabled={busy}
                   onClick={handleParsePasted}
-                  className="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-50"
+                  className="flex-1 min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-50"
                 >
                   {busy ? 'Parsing…' : 'Parse receipt text'}
                 </button>
                 <button
                   type="button"
                   onClick={handleStartManual}
-                  className="sm:w-auto px-4 py-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-medium flex items-center justify-center gap-1.5"
+                  className="sm:w-auto min-h-[46px] px-4 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm font-medium flex items-center justify-center gap-1.5"
                 >
                   <PlusCircle className="w-4 h-4" />
                   Type manually
@@ -458,6 +595,9 @@ export const App: React.FC = () => {
         {view === 'add' && addStep === 'crop' && selectedFile && (
           <ReceiptCropper
             file={selectedFile}
+            busy={busy}
+            processorName={health?.processorName}
+            trainingNotice={health?.trainingNotice}
             onCancel={() => {
               setSelectedFile(null);
               setAddStep('choose');
@@ -468,6 +608,7 @@ export const App: React.FC = () => {
 
         {view === 'add' && addStep === 'review' && draft && (
           <ReviewItems
+            key={draftKey}
             draft={draft}
             saving={busy}
             onBack={() => setAddStep('choose')}
@@ -482,10 +623,10 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  setView('add');
+                  switchView('add');
                   setAddStep('choose');
                 }}
-                className="text-sm font-semibold text-emerald-700 hover:underline"
+                className="min-h-[36px] px-2 text-sm font-semibold text-emerald-700 hover:underline"
               >
                 + Add receipt
               </button>
@@ -497,7 +638,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => ensureSignedIn()}
-                  className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold"
+                  className="min-h-[44px] px-5 rounded-xl bg-emerald-600 text-white text-sm font-semibold"
                 >
                   Sign in with Google
                 </button>
@@ -505,6 +646,17 @@ export const App: React.FC = () => {
             ) : loadingTracked ? (
               <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
                 Loading your tracked items…
+              </div>
+            ) : trackedError ? (
+              <div role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 space-y-2">
+                <p>{trackedError}</p>
+                <button
+                  type="button"
+                  onClick={loadTracked}
+                  className="font-semibold underline"
+                >
+                  Retry
+                </button>
               </div>
             ) : tracked.length === 0 ? (
               <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
@@ -523,6 +675,11 @@ export const App: React.FC = () => {
                         <span className="rounded-full bg-slate-100 text-slate-600 text-[11px] font-medium px-2 py-0.5">
                           {it.channel === 'online' ? 'Costco.com' : `Whse #${it.warehouseId || '?'}`}
                         </span>
+                        {it.status === 'drop_found' && (
+                          <span className="rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-semibold px-2 py-0.5">
+                            Save ${it.potentialSavings.toFixed(2)}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
                         <span className="font-mono">#{it.itemNumber}</span>
@@ -531,19 +688,20 @@ export const App: React.FC = () => {
                           {it.qty > 1 ? ` × ${it.qty}` : ''}
                           {it.instantSavingsPerUnit > 0 ? ` (after $${it.instantSavingsPerUnit.toFixed(2)} off)` : ''}
                         </span>
-                        <span>Eligible thru {it.eligibleUntil}</span>
+                        <span>Claim by {it.claimDeadline || it.eligibleUntil}</span>
                       </div>
                       <div className="text-[11px] text-emerald-700 font-medium">
                         {it.latestPrice !== null
                           ? `Latest check: $${it.latestPrice.toFixed(2)}`
-                          : 'Queued for automated daily price check'}
+                          : 'Queued for automated price check'}
                       </div>
                     </div>
                     <button
                       type="button"
+                      disabled={deletingId === it.id}
                       aria-label={`Remove ${it.name}`}
-                      onClick={() => handleDeleteItem(it.id)}
-                      className="p-2 text-slate-400 hover:text-rose-600 rounded-lg shrink-0"
+                      onClick={() => handleDeleteItem(it)}
+                      className="w-[44px] h-[44px] flex items-center justify-center text-slate-400 hover:text-rose-600 rounded-lg shrink-0 disabled:opacity-40"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -553,6 +711,75 @@ export const App: React.FC = () => {
             )}
           </section>
         )}
+
+        {view === 'settings' && user && (
+          <section className="space-y-4">
+            <h2 className="text-lg font-bold text-slate-900">Account &amp; privacy</h2>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
+              <div className="text-sm">
+                <span className="text-slate-500">Signed in as: </span>
+                <span className="font-medium text-slate-900">{user.email}</span>
+              </div>
+              <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={Boolean(profile?.emailAlertsEnabled)}
+                  onChange={(e) => handleToggleEmailAlerts(e.target.checked)}
+                  className="mt-1 rounded border-slate-300 w-4 h-4"
+                />
+                <span>
+                  <span className="font-medium block">Send price-drop email alerts</span>
+                  <span className="text-xs text-slate-500">
+                    Optional. You can turn alerts off anytime (every email also includes an unsubscribe link).
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
+              <h3 className="font-semibold text-sm text-slate-900">Your data</h3>
+              <button
+                type="button"
+                onClick={handleExportData}
+                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-medium text-slate-800 flex items-center justify-center gap-2"
+              >
+                <Download className="w-4 h-4" />
+                Export my data (JSON)
+              </button>
+              <button
+                type="button"
+                onClick={() => signOutUser().then(() => setView('add'))}
+                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-medium text-slate-700"
+              >
+                Sign out
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleDeleteAccount}
+                className="w-full min-h-[44px] rounded-xl border border-rose-300 bg-rose-50 text-sm font-semibold text-rose-700 disabled:opacity-50"
+              >
+                Delete account &amp; all data
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* Non-affiliation disclaimer + Privacy/Terms links */}
+        <footer className="pt-4 pb-2 text-center text-[11px] text-slate-500 space-y-1.5">
+          <p>
+            Independent tool — not affiliated with, endorsed by, or sponsored by Costco Wholesale Corporation. Eligibility &amp; savings are estimates only; Costco determines final adjustments.
+          </p>
+          <div className="flex items-center justify-center gap-4">
+            <button type="button" onClick={() => setLegalDoc('privacy')} className="underline hover:text-slate-700">
+              Privacy Policy
+            </button>
+            <button type="button" onClick={() => setLegalDoc('terms')} className="underline hover:text-slate-700">
+              Terms of Use
+            </button>
+          </div>
+        </footer>
       </main>
 
       {/* Bottom mobile navigation bar */}
@@ -560,11 +787,8 @@ export const App: React.FC = () => {
         <div className="max-w-3xl mx-auto grid grid-cols-2">
           <button
             type="button"
-            onClick={() => {
-              setView('add');
-              setStatusMsg(null);
-            }}
-            className={`py-3 flex flex-col items-center gap-0.5 text-xs font-medium ${
+            onClick={() => switchView('add')}
+            className={`py-3 min-h-[56px] flex flex-col items-center gap-0.5 text-xs font-medium ${
               view === 'add' ? 'text-emerald-700' : 'text-slate-500'
             }`}
           >
@@ -573,19 +797,54 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setView('tracked');
-              if (user) loadTracked();
-            }}
-            className={`py-3 flex flex-col items-center gap-0.5 text-xs font-medium ${
+            onClick={() => switchView('tracked')}
+            className={`py-3 min-h-[56px] flex flex-col items-center gap-0.5 text-xs font-medium ${
               view === 'tracked' ? 'text-emerald-700' : 'text-slate-500'
             }`}
           >
             <ReceiptText className="w-5 h-5" />
-            Tracked ({tracked.length})
+            {user ? `Tracked (${tracked.length})` : 'Tracked'}
           </button>
         </div>
       </nav>
+
+      {/* Lightweight Privacy Policy / Terms modal */}
+      {legalDoc && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 p-4 flex items-center justify-center">
+          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[80vh] overflow-y-auto p-5 space-y-3 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">
+                {legalDoc === 'privacy' ? 'Privacy Policy (Summary)' : 'Terms of Use (Summary)'}
+              </h2>
+              <button type="button" aria-label="Close" onClick={() => setLegalDoc(null)} className="p-2 text-slate-500">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {legalDoc === 'privacy' ? (
+              <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
+                <p><strong>What we store:</strong> Your Google Sign-In user ID, verified email, alert preference, and sanitized receipt line items (warehouse #, purchase date, item #, name, quantity, price paid, discount, tax flag).</p>
+                <p><strong>Receipt photos:</strong> Photos are cropped/masked locally on your device, transmitted over HTTPS in memory only, and never written to disk, storage, or logs. We recommend covering or cropping out membership numbers, barcodes, card digits, and cashier names.</p>
+                <p><strong>Third-party processors:</strong> Hosting and authentication run on Google Cloud / Firebase. Optional photo scanning sends only the cropped image to the active AI processor disclosed on the scan screen ({health?.processorName || 'configured AI provider'}). Email alerts (opt-in) will use Resend.</p>
+                <p><strong>Operational logs:</strong> Standard hosting infrastructure logs request metadata (IP address, timestamp, user-agent) temporarily for security and reliability.</p>
+                <p><strong>Your rights:</strong> Export your data or permanently delete your account and all saved records anytime under <strong>Account</strong>.</p>
+              </div>
+            ) : (
+              <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
+                <p><strong>No affiliation:</strong> This is an independent utility not affiliated with, endorsed by, or sponsored by Costco Wholesale Corporation.</p>
+                <p><strong>Estimates only:</strong> 30-day eligibility dates, promo deadlines, and price-drop amounts are informational estimates. Costco determines final price-adjustment eligibility (active membership, same channel/warehouse, receipt requirement, and clearance/manager discretion apply).</p>
+                <p><strong>As-is service:</strong> Provided for personal, non-commercial use (18+) with no uptime or refund guarantees. Do not upload sensitive documents beyond redacted receipt line items.</p>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setLegalDoc(null)}
+              className="w-full min-h-[44px] rounded-xl bg-slate-900 text-white text-sm font-semibold"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

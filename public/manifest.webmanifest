@@ -1,7 +1,7 @@
 {
   "name": "Receipt Price Tracker",
-  "short_name": "PriceTrack",
-  "description": "Upload Costco receipts and catch 30-day price drops before the adjustment window closes.",
+  "short_name": "Price Tracker",
+  "description": "Independent receipt tracker to catch 30-day Costco price drops before your adjustment window closes.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f8fafc",

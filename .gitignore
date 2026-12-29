@@ -4,5 +4,11 @@ packages/*/dist/
 .env*
 !.env.example
 *.log
+*.pem
+*.key
+*service-account*.json
+*credentials*.json
+.firebase/
+firebase-debug.log
 .DS_Store
 spike_report.json

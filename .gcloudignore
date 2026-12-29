@@ -9,5 +9,13 @@ coverage/
 *.map
 *.d.ts
 *.tsbuildinfo
+*.log
+.DS_Store
 scripts/
+docs/
+packages/core/tests/
+packages/core/node_modules/
+firestore.rules
+firebase-blueprint.json
+.firebaserc
 spike_report.json
