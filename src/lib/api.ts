@@ -5,8 +5,11 @@ import type {
   ReceiptLineDraft,
   ReceiptRecord,
   TrackedItemRecord,
+  UserProfile,
 } from '@core/types';
 import { getIdTokenOrThrow } from './firebase';
+
+export type { UserProfile };
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
@@ -17,17 +20,6 @@ export interface HealthResponse {
   imageExtractorReady: boolean;
   processorName?: string;
   trainingNotice?: string;
-}
-
-export interface UserProfile {
-  uid: string;
-  email: string | null;
-  defaultWarehouseId: string | null;
-  defaultZip: string | null;
-  emailAlertsEnabled: boolean;
-  cohortStatus: string;
-  createdAt: string;
-  updatedAt: string;
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}, authRequired = true): Promise<T> {
@@ -62,7 +54,7 @@ export function fetchProfile(): Promise<UserProfile> {
 }
 
 export function updateProfile(
-  patch: Partial<Pick<UserProfile, 'defaultWarehouseId' | 'defaultZip' | 'emailAlertsEnabled'>>
+  patch: Partial<Pick<UserProfile, 'defaultWarehouseId' | 'defaultZip' | 'timeZone' | 'emailAlertsEnabled'>>
 ): Promise<UserProfile> {
   return apiFetch<UserProfile>('/api/v1/me', { method: 'PATCH', body: JSON.stringify(patch) });
 }
@@ -94,6 +86,7 @@ export interface SaveReceiptInput {
   channel: Channel;
   warehouseId: string | null;
   zipCode: string | null;
+  timeZone?: string;
   purchaseDate: string;
   inputMode: InputMode;
   subtotal: number | null;

@@ -7,7 +7,12 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
+
+const envConfig = import.meta.env.VITE_FIREBASE_CONFIG_JSON
+  ? JSON.parse(import.meta.env.VITE_FIREBASE_CONFIG_JSON)
+  : null;
+const firebaseConfig = envConfig || defaultFirebaseConfig;
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);

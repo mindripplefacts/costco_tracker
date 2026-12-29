@@ -1,15 +1,23 @@
 {
   "name": "costco-tracker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "vite",
     "build:core": "tsc -p packages/core/tsconfig.json",
     "build:web": "vite build",
     "build": "npm run build:core && npm run build:web",
+    "typecheck": "npm run build:core && tsc --noEmit",
+    "prestart": "node -e \"if(!require('fs').existsSync('./packages/core/dist/index.js')||!require('fs').existsSync('./dist/index.html')){console.error('Run npm run build before start');process.exit(1)}\"",
     "start": "node server.js",
-    "test": "bun test packages/core/tests/core.test.ts"
+    "test": "npm run build:core && bun test packages/core/tests/core.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.0",

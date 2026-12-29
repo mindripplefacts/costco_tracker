@@ -1,12 +1,28 @@
 import type { Channel, EligibilityResult } from './types.js';
-import { normalizeItemNumber } from './pii.js';
+import { normalizeItemNumber, normalizeNumericId } from './pii.js';
 
 const MS_PER_DAY = 86_400_000;
 export const DEFAULT_TIME_ZONE = 'America/New_York';
 
 /**
- * Validates that a YYYY-MM-DD string is a real Gregorian calendar date
- * (rejects e.g. 2026-02-30 or 2026-13-01 instead of silently rolling over).
+ * Checks whether a string is a valid IANA timezone identifier.
+ */
+export function isValidTimeZone(tz: string): boolean {
+  if (!tz || typeof tz !== 'string' || tz.length > 64) return false;
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function safeTimeZone(tz: string | null | undefined): string {
+  return tz && isValidTimeZone(tz) ? tz : DEFAULT_TIME_ZONE;
+}
+
+/**
+ * Validates that a YYYY-MM-DD string is a real Gregorian calendar date.
  */
 export function isValidCalendarDate(dateStr: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
@@ -27,7 +43,7 @@ export function formatDateInTimeZone(dateInput: Date | string, timeZone = DEFAUL
   const dt = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (Number.isNaN(dt.getTime())) return '';
   return new Intl.DateTimeFormat('en-CA', {
-    timeZone,
+    timeZone: safeTimeZone(timeZone),
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -75,6 +91,10 @@ export function computeNetUnitPrice(unitPricePaid: number, instantSavingsPerUnit
   return roundMoney(Math.max(0, unitPricePaid - savings));
 }
 
+/**
+ * Channel-separated cache key normalizing leading zeros on both warehouseId and itemNumber
+ * so "01206" and "1206" never trigger duplicate paid Apify lookups.
+ */
 export function buildCacheKey(
   channel: Channel,
   warehouseId: string | null,
@@ -84,23 +104,24 @@ export function buildCacheKey(
   if (channel === 'online') {
     return `online__online__${sku}`;
   }
-  if (!warehouseId || !/^\d{1,6}$/.test(warehouseId)) {
+  const wh = warehouseId ? normalizeNumericId(warehouseId) : '';
+  if (!wh || !/^\d{1,6}$/.test(wh)) {
     throw new Error('Warehouse ID is required to build a warehouse cache key');
   }
-  return `warehouse__${warehouseId}__${sku}`;
+  return `warehouse__${wh}__${sku}`;
 }
 
 export function getClaimInstructions(channel: Channel, warehouseId: string | null): string {
   if (channel === 'online') {
     return 'Request an adjustment via Costco.com Orders & Returns (credit typically posts in 5–10 business days). Estimate only — active membership required and Costco determines final eligibility.';
   }
-  const wh = warehouseId ? `warehouse #${warehouseId}` : 'the same Costco warehouse where you purchased it';
+  const wh = warehouseId ? `warehouse #${normalizeNumericId(warehouseId)}` : 'the same Costco warehouse where you purchased it';
   return `Visit the Returns/Membership counter at ${wh} with your receipt (or Costco app digital receipt) before the deadline. Estimate only — active membership required; clearance/manager discretion may apply.`;
 }
 
-function normalizePromoEndDay(promoEnd: string | null | undefined, timeZone: string): string | null {
-  if (!promoEnd) return null;
-  const trimmed = promoEnd.trim();
+function normalizePromoDay(promoDate: string | null | undefined, timeZone: string): string | null {
+  if (!promoDate) return null;
+  const trimmed = promoDate.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
     return isValidCalendarDate(trimmed) ? trimmed : null;
   }
@@ -116,33 +137,37 @@ export interface EligibilityInput {
   unitPricePaid: number;
   instantSavingsPerUnit: number;
   latestSameChannelPrice: number | null;
+  promoStart?: string | null;
   promoEnd?: string | null;
-  asOfDate?: string; // YYYY-MM-DD (defaults to today in timeZone)
-  timeZone?: string; // IANA timezone, defaults to America/New_York
+  asOfDate?: string;
+  timeZone?: string;
 }
 
 /**
  * Evaluates Costco's 30-day price-adjustment policy:
- * - Eligible within 30 days of purchase.
- * - For sale-dated promotions, claim must occur during the promo dates AND within 30 days.
+ * - Eligible within 30 days of purchase in the item's local timezone.
+ * - For sale-dated promotions, checks promoStart <= today <= promoEnd when provided.
  * - A past promoEnd does NOT expire the item's remaining 30-day window for future drops.
  * - Strictly same-channel comparison (warehouse vs. warehouse, online vs. online).
  */
 export function evaluateEligibility(input: EligibilityInput): EligibilityResult {
-  const tz = input.timeZone || DEFAULT_TIME_ZONE;
-  const today = input.asOfDate && isValidCalendarDate(input.asOfDate.slice(0, 10))
-    ? input.asOfDate.slice(0, 10)
-    : getTodayIso(tz);
+  const tz = safeTimeZone(input.timeZone);
+  const today =
+    input.asOfDate && isValidCalendarDate(input.asOfDate.slice(0, 10))
+      ? input.asOfDate.slice(0, 10)
+      : getTodayIso(tz);
 
   const eligibleUntil = addDaysIso(input.purchaseDate, 30);
   const windowDaysLeft = diffDaysIso(today, eligibleUntil);
   const isWindowExpired = windowDaysLeft < 0;
 
-  const promoDay = normalizePromoEndDay(input.promoEnd, tz);
-  const isPromoActive = promoDay !== null && diffDaysIso(today, promoDay) >= 0;
+  const promoStartDay = normalizePromoDay(input.promoStart, tz);
+  const promoEndDay = normalizePromoDay(input.promoEnd, tz);
+  const promoNotStarted = promoStartDay !== null && diffDaysIso(today, promoStartDay) > 0;
+  const isPromoActive =
+    promoEndDay !== null && !promoNotStarted && diffDaysIso(today, promoEndDay) >= 0;
 
-  // Claim deadline uses the active promo end ONLY if the promo hasn't ended yet and ends before +30d.
-  const claimDeadline = isPromoActive && promoDay < eligibleUntil ? promoDay : eligibleUntil;
+  const claimDeadline = isPromoActive && promoEndDay < eligibleUntil ? promoEndDay : eligibleUntil;
   const daysLeft = diffDaysIso(today, claimDeadline);
   const isExpired = isWindowExpired;
 
@@ -153,9 +178,10 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
     Number.isFinite(input.latestSameChannelPrice) &&
     input.latestSameChannelPrice > 0;
 
-  const unitDrop = !isExpired && hasPrice && safeQty > 0
-    ? roundMoney(Math.max(0, netUnitPricePaid - (input.latestSameChannelPrice as number)))
-    : 0;
+  const unitDrop =
+    !isExpired && !promoNotStarted && hasPrice && safeQty > 0
+      ? roundMoney(Math.max(0, netUnitPricePaid - (input.latestSameChannelPrice as number)))
+      : 0;
   const potentialSavings = !isExpired && unitDrop >= 0.01 ? roundMoney(unitDrop * safeQty) : 0;
 
   const isDropFound = !isExpired && unitDrop >= 0.01;

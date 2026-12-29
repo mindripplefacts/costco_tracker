@@ -90,6 +90,37 @@ export const App: React.FC = () => {
   const [tracked, setTracked] = useState<TrackedItemRecord[]>([]);
   const [trackedError, setTrackedError] = useState<string | null>(null);
   const [loadingTracked, setLoadingTracked] = useState(false);
+  const [settingsWarehouse, setSettingsWarehouse] = useState('');
+  const [settingsZip, setSettingsZip] = useState('');
+
+  const openLegalDoc = (doc: LegalDoc) => {
+    setLegalDoc(doc);
+    const targetPath = doc === 'privacy' ? '/privacy' : doc === 'terms' ? '/terms' : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+  };
+
+  useEffect(() => {
+    const syncFromPath = () => {
+      const p = window.location.pathname;
+      if (p === '/privacy') setLegalDoc('privacy');
+      else if (p === '/terms') setLegalDoc('terms');
+      else setLegalDoc(null);
+    };
+    syncFromPath();
+    window.addEventListener('popstate', syncFromPath);
+    return () => window.removeEventListener('popstate', syncFromPath);
+  }, []);
+
+  useEffect(() => {
+    if (!legalDoc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') openLegalDoc(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [legalDoc]);
 
   useEffect(() => {
     fetchHealth()
@@ -104,7 +135,11 @@ export const App: React.FC = () => {
         fetchProfile()
           .then((p) => {
             setProfile(p);
-            if (p.defaultWarehouseId && !hintWarehouseId) setHintWarehouseId(p.defaultWarehouseId);
+            setSettingsWarehouse(p.defaultWarehouseId || '');
+            setSettingsZip(p.defaultZip || '');
+            if (p.defaultWarehouseId) {
+              setHintWarehouseId((prev) => prev || p.defaultWarehouseId || '');
+            }
           })
           .catch(() => null);
       } else {
@@ -114,7 +149,6 @@ export const App: React.FC = () => {
       }
     });
     return () => unsub();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -278,8 +312,10 @@ export const App: React.FC = () => {
 
     setBusy(true);
     try {
+      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York';
       const res = await saveReceipt({
         ...payload,
+        timeZone: profile?.timeZone || browserTz,
         inputMode,
         idempotencyKey,
       });
@@ -325,6 +361,33 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSaveDefaults = async () => {
+    setErrorMsg(null);
+    const wh = settingsWarehouse.replace(/\D/g, '').slice(0, 6);
+    const zip = settingsZip.replace(/\D/g, '').slice(0, 5);
+    if (wh && !/^\d{1,6}$/.test(wh)) {
+      setErrorMsg('Default warehouse # must be 1–6 digits.');
+      return;
+    }
+    if (zip && !/^\d{5}$/.test(zip)) {
+      setErrorMsg('Default ZIP code must be 5 digits.');
+      return;
+    }
+    try {
+      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/New_York';
+      const next = await updateProfile({
+        defaultWarehouseId: wh || null,
+        defaultZip: zip || null,
+        timeZone: browserTz,
+      });
+      setProfile(next);
+      if (next.defaultWarehouseId) setHintWarehouseId(next.defaultWarehouseId);
+      setStatusMsg('Saved default warehouse preferences.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save defaults.');
+    }
+  };
+
   const handleExportData = async () => {
     setErrorMsg(null);
     try {
@@ -360,6 +423,15 @@ export const App: React.FC = () => {
   };
 
   const switchView = (next: View) => {
+    if (
+      view === 'add' &&
+      next !== 'add' &&
+      addStep === 'review' &&
+      draft &&
+      !window.confirm('Leave receipt confirmation? Unsaved edits will be discarded.')
+    ) {
+      return;
+    }
     setView(next);
     setErrorMsg(null);
     setStatusMsg(null);
@@ -387,7 +459,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => switchView('settings')}
-                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium"
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium"
                 >
                   <Settings className="w-4 h-4" />
                   Account
@@ -396,7 +468,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => ensureSignedIn()}
-                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold whitespace-nowrap"
+                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold whitespace-nowrap"
                 >
                   <LogIn className="w-4 h-4" />
                   <span className="sm:hidden">Sign in</span>
@@ -412,8 +484,8 @@ export const App: React.FC = () => {
         {authNotice && (
           <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
             <div className="flex justify-between gap-2">
-              <p>{authNotice}</p>
-              <button type="button" aria-label="Dismiss" onClick={() => setAuthNotice(null)} className="p-1 shrink-0">
+              <p className="py-1">{authNotice}</p>
+              <button type="button" aria-label="Dismiss" onClick={() => setAuthNotice(null)} className="-m-2 w-[44px] h-[44px] flex items-center justify-center shrink-0 rounded-lg">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -422,7 +494,7 @@ export const App: React.FC = () => {
                 href={normalizeLocalhostUrl()}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 font-semibold text-amber-950 underline"
+                className="inline-flex items-center gap-1.5 font-semibold text-amber-950 underline min-h-[44px]"
               >
                 Open in Browser to Sign In
                 <ExternalLink className="w-4 h-4" />
@@ -433,11 +505,11 @@ export const App: React.FC = () => {
 
         {statusMsg && (
           <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900 flex items-start justify-between gap-2">
-            <div className="flex gap-2">
+            <div className="flex gap-2 py-1">
               <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600" />
               <span>{statusMsg}</span>
             </div>
-            <button type="button" aria-label="Dismiss" onClick={() => setStatusMsg(null)} className="p-1 shrink-0">
+            <button type="button" aria-label="Dismiss" onClick={() => setStatusMsg(null)} className="-m-2 w-[44px] h-[44px] flex items-center justify-center shrink-0 rounded-lg">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -445,8 +517,8 @@ export const App: React.FC = () => {
 
         {errorMsg && (
           <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800 flex items-start justify-between gap-2">
-            <span>{errorMsg}</span>
-            <button type="button" aria-label="Dismiss" onClick={() => setErrorMsg(null)} className="p-1 shrink-0">
+            <span className="py-1">{errorMsg}</span>
+            <button type="button" aria-label="Dismiss" onClick={() => setErrorMsg(null)} className="-m-2 w-[44px] h-[44px] flex items-center justify-center shrink-0 rounded-lg">
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -558,7 +630,7 @@ export const App: React.FC = () => {
                     setPastedText(SAMPLE_PASTE);
                     setErrorMsg(null);
                   }}
-                  className="min-h-[36px] px-2 text-xs font-semibold text-emerald-700 hover:underline"
+                  className="min-h-[44px] px-2 text-xs font-semibold text-emerald-700 hover:underline"
                 >
                   Try sample receipt
                 </button>
@@ -626,7 +698,7 @@ export const App: React.FC = () => {
                   switchView('add');
                   setAddStep('choose');
                 }}
-                className="min-h-[36px] px-2 text-sm font-semibold text-emerald-700 hover:underline"
+                className="min-h-[44px] px-2 text-sm font-semibold text-emerald-700 hover:underline"
               >
                 + Add receipt
               </button>
@@ -735,6 +807,44 @@ export const App: React.FC = () => {
                   </span>
                 </span>
               </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+                <div>
+                  <label htmlFor="default-wh" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Default warehouse #
+                  </label>
+                  <input
+                    id="default-wh"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="e.g. 1206"
+                    value={settingsWarehouse}
+                    onChange={(e) => setSettingsWarehouse(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    className="w-full h-[44px] rounded-lg border border-slate-300 px-3"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="default-zip" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Default ZIP code
+                  </label>
+                  <input
+                    id="default-zip"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="e.g. 27523"
+                    value={settingsZip}
+                    onChange={(e) => setSettingsZip(e.target.value.replace(/\D/g, '').slice(0, 5))}
+                    className="w-full h-[44px] rounded-lg border border-slate-300 px-3"
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveDefaults}
+                className="w-full min-h-[44px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold"
+              >
+                Save defaults
+              </button>
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
@@ -772,10 +882,10 @@ export const App: React.FC = () => {
             Independent tool — not affiliated with, endorsed by, or sponsored by Costco Wholesale Corporation. Eligibility &amp; savings are estimates only; Costco determines final adjustments.
           </p>
           <div className="flex items-center justify-center gap-4">
-            <button type="button" onClick={() => setLegalDoc('privacy')} className="underline hover:text-slate-700">
+            <button type="button" onClick={() => openLegalDoc('privacy')} className="min-h-[44px] px-2 underline hover:text-slate-700">
               Privacy Policy
             </button>
-            <button type="button" onClick={() => setLegalDoc('terms')} className="underline hover:text-slate-700">
+            <button type="button" onClick={() => openLegalDoc('terms')} className="min-h-[44px] px-2 underline hover:text-slate-700">
               Terms of Use
             </button>
           </div>
@@ -808,15 +918,29 @@ export const App: React.FC = () => {
         </div>
       </nav>
 
-      {/* Lightweight Privacy Policy / Terms modal */}
+      {/* Accessible Privacy Policy / Terms dialog synced with /privacy and /terms */}
       {legalDoc && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 p-4 flex items-center justify-center">
-          <div className="bg-white rounded-2xl max-w-lg w-full max-h-[80vh] overflow-y-auto p-5 space-y-3 shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 p-4 flex items-center justify-center"
+          onClick={() => openLegalDoc(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="legal-dialog-title"
+            className="bg-white rounded-2xl max-w-lg w-full max-h-[80vh] overflow-y-auto p-5 space-y-3 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-slate-900">
+              <h2 id="legal-dialog-title" className="text-base font-bold text-slate-900">
                 {legalDoc === 'privacy' ? 'Privacy Policy (Summary)' : 'Terms of Use (Summary)'}
               </h2>
-              <button type="button" aria-label="Close" onClick={() => setLegalDoc(null)} className="p-2 text-slate-500">
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => openLegalDoc(null)}
+                className="w-[44px] h-[44px] flex items-center justify-center text-slate-500"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -837,7 +961,7 @@ export const App: React.FC = () => {
             )}
             <button
               type="button"
-              onClick={() => setLegalDoc(null)}
+              onClick={() => openLegalDoc(null)}
               className="w-full min-h-[44px] rounded-xl bg-slate-900 text-white text-sm font-semibold"
             >
               Close

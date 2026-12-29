@@ -1,6 +1,19 @@
 import { z } from 'zod';
-import { isValidItemNumber, normalizeItemNumber, sanitizeItemNumber, scrubPiiText } from './pii.js';
-import { getTodayIso, isValidCalendarDate } from './eligibility.js';
+import {
+  isValidItemNumber,
+  normalizeItemNumber,
+  normalizeNumericId,
+  sanitizeItemNumber,
+  scrubPiiText,
+} from './pii.js';
+import {
+  DEFAULT_TIME_ZONE,
+  addDaysIso,
+  getTodayIso,
+  isValidCalendarDate,
+  isValidTimeZone,
+  roundMoney,
+} from './eligibility.js';
 import type { ParsedReceiptDraft, ReceiptLineDraft } from './types.js';
 
 export const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -15,9 +28,14 @@ export const TrackedItemStatusSchema = z.enum([
   'dismissed',
   'expired',
 ]);
-
-// Client-settable status values (prevents clients from forging 'drop_found' or resurrecting 'expired')
 export const ClientItemStatusSchema = z.enum(['claimed', 'dismissed', 'tracking']);
+
+export const TimeZoneSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(isValidTimeZone, 'Invalid IANA timezone');
 
 const ValidCalendarDateSchema = z
   .string()
@@ -27,21 +45,8 @@ const ValidCalendarDateSchema = z
 
 const ValidPurchaseDateSchema = ValidCalendarDateSchema.refine((d) => {
   const today = getTodayIso();
-  // Allow up to +1 day for timezone travel and up to 365 days back for manual history
-  return d <= addOneDay(today) && d >= subtractDays(today, 365);
+  return d <= addDaysIso(today, 1) && d >= addDaysIso(today, -365);
 }, 'Purchase date must be within the last 365 days');
-
-function addOneDay(iso: string): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + 1));
-  return dt.toISOString().slice(0, 10);
-}
-
-function subtractDays(iso: string, days: number): string {
-  const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d - days));
-  return dt.toISOString().slice(0, 10);
-}
 
 export const ReceiptLineInputSchema = z
   .object({
@@ -75,6 +80,7 @@ export const SaveReceiptRequestSchema = z
       .string()
       .trim()
       .regex(/^\d{1,6}$/, 'Warehouse ID must be numeric')
+      .transform(normalizeNumericId)
       .nullable()
       .optional()
       .default(null),
@@ -85,6 +91,7 @@ export const SaveReceiptRequestSchema = z
       .nullable()
       .optional()
       .default(null),
+    timeZone: TimeZoneSchema.optional().default(DEFAULT_TIME_ZONE),
     purchaseDate: ValidPurchaseDateSchema,
     inputMode: InputModeSchema,
     subtotal: z.number().finite().min(0).max(100000).nullable().optional().default(null),
@@ -110,7 +117,7 @@ export const ParseReceiptRequestSchema = z
       .optional(),
     pastedText: z.string().trim().min(1).max(20_000).optional(),
     hintChannel: ChannelSchema.optional(),
-    hintWarehouseId: z.string().trim().regex(/^\d{1,6}$/).optional(),
+    hintWarehouseId: z.string().trim().regex(/^\d{1,6}$/).transform(normalizeNumericId).optional(),
     hintPurchaseDate: ValidCalendarDateSchema.optional(),
   })
   .strict()
@@ -133,17 +140,20 @@ export const UpdateTrackedItemSchema = z
 
 export const UpdateProfileSchema = z
   .object({
-    defaultWarehouseId: z.string().trim().regex(/^\d{1,6}$/).nullable().optional(),
-    defaultZip: z.string().trim().regex(/^\d{5}$/).nullable().optional(),
+    defaultWarehouseId: z
+      .string()
+      .trim()
+      .regex(/^\d{1,6}$/, 'Warehouse ID must be numeric')
+      .transform(normalizeNumericId)
+      .nullable()
+      .optional(),
+    defaultZip: z.string().trim().regex(/^\d{5}$/, 'ZIP code must be 5 digits').nullable().optional(),
+    timeZone: TimeZoneSchema.optional(),
     emailAlertsEnabled: z.boolean().optional(),
   })
   .strict()
   .refine((obj) => Object.keys(obj).length > 0, 'Provide at least one field to update');
 
-/**
- * Strict allow-list sanitizer applied to every Vision AI or pasted-text output.
- * Drops every unrecognized field and scrubs PII *before* truncating strings.
- */
 export function sanitizeParsedDraft(
   raw: unknown,
   extractor: ParsedReceiptDraft['extractor'],
@@ -155,7 +165,7 @@ export function sanitizeParsedDraft(
   const channel = obj.channel === 'online' ? 'online' : 'warehouse';
   const rawWh =
     typeof obj.warehouseId === 'string' || typeof obj.warehouseId === 'number'
-      ? String(obj.warehouseId).replace(/\D/g, '').slice(0, 6)
+      ? normalizeNumericId(String(obj.warehouseId)).slice(0, 6)
       : '';
   const warehouseId = channel === 'online' ? null : rawWh.length >= 1 ? rawWh : null;
 
@@ -171,7 +181,7 @@ export function sanitizeParsedDraft(
   const numOrNull = (v: unknown): number | null => {
     const n =
       typeof v === 'number' ? v : typeof v === 'string' ? Number(v.replace(/[$,\s]/g, '')) : NaN;
-    return Number.isFinite(n) && n >= 0 ? Math.round((n + 1e-9) * 100) / 100 : null;
+    return Number.isFinite(n) && n >= 0 ? roundMoney(n) : null;
   };
 
   const warnings: string[] = [];
@@ -193,7 +203,6 @@ export function sanitizeParsedDraft(
     const it = entry as Record<string, unknown>;
     const rawSku = sanitizeItemNumber(String(it.itemNumber ?? ''));
     const rawName = typeof it.name === 'string' ? it.name : '';
-    // Scrub BEFORE slicing so a long digit run isn't truncated below detection length
     const scrubbedName = scrubPiiText(rawName);
     scrubbedFields += scrubbedName.redactedCount;
     const cleanName = scrubbedName.text.slice(0, 120);

@@ -349,7 +349,7 @@ export const ReviewItems: React.FC<ReviewItemsProps> = ({ draft, saving, onBack,
                 </div>
               </div>
 
-              <label className="inline-flex items-center gap-2 text-xs text-slate-600 min-h-[32px]">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600 min-h-[44px]">
                 <input
                   type="checkbox"
                   checked={r.taxable}

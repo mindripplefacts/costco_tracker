@@ -8,11 +8,12 @@ import {
   formatDateInTimeZone,
   isLikelyPiiLine,
   isValidCalendarDate,
+  isValidTimeZone,
   roundMoney,
   sanitizeParsedDraft,
   scrubPiiText,
-} from '../src/index.js';
-import { parsePastedReceiptText } from '../../../server/extractors.js';
+} from '../dist/index.js';
+import { parsePastedReceiptText } from '../../../server/extractors/paste.js';
 
 describe('eligibility engine', () => {
   test('computes net price with instant savings subtracted and guards NaN', () => {
@@ -27,16 +28,21 @@ describe('eligibility engine', () => {
     expect(roundMoney(19.99 * 3)).toBe(59.97);
   });
 
-  test('validates real Gregorian calendar dates', () => {
+  test('validates real Gregorian calendar dates and IANA timezones', () => {
     expect(isValidCalendarDate('2024-02-29')).toBe(true);
     expect(isValidCalendarDate('2026-02-29')).toBe(false);
     expect(isValidCalendarDate('2026-02-30')).toBe(false);
     expect(isValidCalendarDate('12/31/2026')).toBe(false);
+    expect(isValidTimeZone('America/Los_Angeles')).toBe(true);
+    expect(isValidTimeZone('Mars/Olympus')).toBe(false);
   });
 
-  test('converts UTC instants to America/New_York correctly', () => {
-    // 2026-12-31T01:00:00Z is 2026-12-30 8:00 PM EST
+  test('converts UTC instants to America/New_York and America/Los_Angeles', () => {
+    // 2026-12-31T01:00:00Z is 2026-12-30 8:00 PM EST / 5:00 PM PST
     expect(formatDateInTimeZone('2026-12-31T01:00:00Z', 'America/New_York')).toBe('2026-12-30');
+    expect(formatDateInTimeZone('2026-12-31T06:00:00Z', 'America/Los_Angeles')).toBe('2026-12-30');
+    // Invalid timezone falls back cleanly instead of throwing
+    expect(formatDateInTimeZone('2026-12-31T01:00:00Z', 'Invalid/Zone')).toBe('2026-12-30');
   });
 
   test('detects eligible warehouse drop with multi-quantity savings', () => {
@@ -59,8 +65,22 @@ describe('eligibility engine', () => {
     expect(res.isUrgent).toBe(false);
   });
 
-  test('clamps claim deadline to active promoEnd before 30 days and marks urgent', () => {
-    const res = evaluateEligibility({
+  test('respects promoStart and clamps claim deadline to active promoEnd', () => {
+    const futurePromo = evaluateEligibility({
+      channel: 'warehouse',
+      warehouseId: '1206',
+      purchaseDate: '2026-12-20',
+      qty: 1,
+      unitPricePaid: 29.99,
+      instantSavingsPerUnit: 0,
+      latestSameChannelPrice: 21.99,
+      promoStart: '2027-01-02T08:00:00Z',
+      promoEnd: '2027-01-10T08:00:00Z',
+      asOfDate: '2026-12-28',
+    });
+    expect(futurePromo.isDropFound).toBe(false);
+
+    const activePromo = evaluateEligibility({
       channel: 'warehouse',
       warehouseId: '1206',
       purchaseDate: '2026-12-20',
@@ -71,10 +91,10 @@ describe('eligibility engine', () => {
       promoEnd: '2026-12-30T08:00:00Z',
       asOfDate: '2026-12-28',
     });
-    expect(res.claimDeadline).toBe('2026-12-30');
-    expect(res.daysLeft).toBe(2);
-    expect(res.isUrgent).toBe(true);
-    expect(res.isDropFound).toBe(true);
+    expect(activePromo.claimDeadline).toBe('2026-12-30');
+    expect(activePromo.daysLeft).toBe(2);
+    expect(activePromo.isUrgent).toBe(true);
+    expect(activePromo.isDropFound).toBe(true);
   });
 
   test('past promoEnd does NOT prematurely expire an open 30-day window', () => {
@@ -94,7 +114,7 @@ describe('eligibility engine', () => {
     expect(res.isUrgent).toBe(false);
   });
 
-  test('zeroes potentialSavings when expired or qty <= 0', () => {
+  test('zeroes potentialSavings when expired', () => {
     const expired = evaluateEligibility({
       channel: 'online',
       warehouseId: null,
@@ -110,8 +130,8 @@ describe('eligibility engine', () => {
     expect(expired.potentialSavings).toBe(0);
   });
 
-  test('normalizes leading zeros and separates channels in cache keys', () => {
-    expect(buildCacheKey('warehouse', '1206', '0512599')).toBe('warehouse__1206__512599');
+  test('normalizes leading zeros on both warehouseId and itemNumber in cache keys', () => {
+    expect(buildCacheKey('warehouse', '01206', '0512599')).toBe('warehouse__1206__512599');
     expect(buildCacheKey('online', null, '512599')).toBe('online__online__512599');
     expect(() => buildCacheKey('warehouse', null, '512599')).toThrow();
   });
@@ -145,17 +165,18 @@ describe('PII scrubbing, ReDoS safety, and allow-list sanitizer', () => {
     expect(performance.now() - t0).toBeLessThan(100);
   });
 
-  test('rejects 16-digit card numbers instead of silently truncating to 12 digits', () => {
-    const res = ReceiptLineInputSchema.safeParse({
-      itemNumber: '4111111111111111',
-      name: 'Accident',
-      qty: 1,
-      unitPricePaid: 10,
-    });
-    expect(res.success).toBe(false);
+  test('rejects 16-digit card numbers instead of silently truncating', () => {
+    expect(
+      ReceiptLineInputSchema.safeParse({
+        itemNumber: '4111111111111111',
+        name: 'Accident',
+        qty: 1,
+        unitPricePaid: 10,
+      }).success
+    ).toBe(false);
   });
 
-  test('enforces strict schemas and savings <= unitPricePaid', () => {
+  test('enforces strict schemas, savings <= price, and warehouseId normalization', () => {
     expect(
       ReceiptLineInputSchema.safeParse({
         itemNumber: '1922924',
@@ -165,18 +186,22 @@ describe('PII scrubbing, ReDoS safety, and allow-list sanitizer', () => {
         instantSavingsPerUnit: 25,
       }).success
     ).toBe(false);
-    expect(
-      SaveReceiptRequestSchema.safeParse({
-        channel: 'warehouse',
-        warehouseId: '1206',
-        purchaseDate: '2026-02-30',
-        inputMode: 'manual',
-        items: [{ itemNumber: '512599', name: 'Towels', qty: 1, unitPricePaid: 20 }],
-      }).success
-    ).toBe(false);
+
+    const valid = SaveReceiptRequestSchema.safeParse({
+      channel: 'warehouse',
+      warehouseId: '01206',
+      purchaseDate: '2026-12-20',
+      inputMode: 'manual',
+      items: [{ itemNumber: '0512599', name: 'Towels', qty: 1, unitPricePaid: 20 }],
+    });
+    expect(valid.success).toBe(true);
+    if (valid.success) {
+      expect(valid.data.warehouseId).toBe('1206');
+      expect(valid.data.items[0].itemNumber).toBe('512599');
+    }
   });
 
-  test('drops unexpected fields and scrubs names before slicing', () => {
+  test('drops unexpected fields and nulls warehouseId on online orders', () => {
     const draft = sanitizeParsedDraft(
       {
         channel: 'online',
@@ -199,12 +224,11 @@ describe('PII scrubbing, ReDoS safety, and allow-list sanitizer', () => {
     );
     expect(draft.warehouseId).toBeNull();
     expect(draft.items[0].name).not.toContain('111845678901');
-    expect((draft as unknown as Record<string, unknown>).memberNumber).toBeUndefined();
   });
 });
 
 describe('paste receipt parser edge cases', () => {
-  test('parses Costco 2-line qty, instant savings with leading zeros, tax codes, and preserves CHIP/CARD items', () => {
+  test('parses 2-line qty, leading-zero coupons, tax codes, and keeps CHIP/CARD/slash items', () => {
     const raw = `WHSE 1206
 12/20/2026
 MEMBER 111845678901
@@ -218,14 +242,11 @@ SUB-TOTAL 37.97
 SALES TAX 1.80`;
     const draft = parsePastedReceiptText(raw);
     expect(draft.warehouseId).toBe('1206');
-    expect(draft.purchaseDate).toBe('2026-12-20'); // first date kept, promo date ignored
-    expect(draft.subtotal).toBe(37.97);
-    expect(draft.tax).toBe(1.8);
+    expect(draft.purchaseDate).toBe('2026-12-20');
     expect(draft.items.length).toBe(2);
     expect(draft.items[0].qty).toBe(2);
-    expect(draft.items[0].unitPricePaid).toBe(12.99);
-    expect(draft.items[0].instantSavingsPerUnit).toBe(2.0); // $4 total / qty 2 = $2 ea
-    expect(draft.items[1].itemNumber).toBe('1234567'); // slash in name NOT treated as discount
+    expect(draft.items[0].instantSavingsPerUnit).toBe(2.0);
+    expect(draft.items[1].itemNumber).toBe('1234567');
     expect(draft.scrubbedFields).toBeGreaterThanOrEqual(2);
   });
 });

@@ -2,19 +2,20 @@
   "entities": {
     "UserProfile": {
       "title": "User Profile",
-      "description": "Private per-user preferences and alert settings (owner-only).",
+      "description": "Private per-user preferences and alert settings (owner read-only; server Admin SDK writes).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
-        "email": { "type": "string", "maxLength": 320 },
-        "defaultWarehouseId": { "type": "string", "maxLength": 6 },
-        "defaultZip": { "type": "string", "maxLength": 5 },
+        "email": { "type": ["string", "null"], "maxLength": 320 },
+        "defaultWarehouseId": { "type": ["string", "null"], "maxLength": 6 },
+        "defaultZip": { "type": ["string", "null"], "maxLength": 5 },
+        "timeZone": { "type": "string", "maxLength": 64 },
         "emailAlertsEnabled": { "type": "boolean" },
-        "cohortStatus": { "type": "string", "maxLength": 20 },
+        "cohortStatus": { "type": "string", "enum": ["active", "invited", "paused"] },
         "createdAt": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 40 }
       },
-      "required": ["uid", "emailAlertsEnabled", "cohortStatus", "createdAt", "updatedAt"]
+      "required": ["uid", "timeZone", "emailAlertsEnabled", "cohortStatus", "createdAt", "updatedAt"]
     },
     "Receipt": {
       "title": "Receipt",
@@ -23,17 +24,18 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "maxLength": 128 },
-        "channel": { "type": "string", "maxLength": 16 },
-        "warehouseId": { "type": "string", "maxLength": 6 },
-        "zipCode": { "type": "string", "maxLength": 5 },
+        "channel": { "type": "string", "enum": ["warehouse", "online"] },
+        "warehouseId": { "type": ["string", "null"], "maxLength": 6 },
+        "zipCode": { "type": ["string", "null"], "maxLength": 5 },
+        "timeZone": { "type": "string", "maxLength": 64 },
         "purchaseDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
-        "inputMode": { "type": "string", "maxLength": 16 },
-        "subtotal": { "type": "number" },
-        "tax": { "type": "number" },
-        "itemCount": { "type": "integer" },
+        "inputMode": { "type": "string", "enum": ["camera", "manual", "paste"] },
+        "subtotal": { "type": ["number", "null"], "minimum": 0, "maximum": 100000 },
+        "tax": { "type": ["number", "null"], "minimum": 0, "maximum": 25000 },
+        "itemCount": { "type": "integer", "minimum": 1, "maximum": 80 },
         "createdAt": { "type": "string", "maxLength": 40 }
       },
-      "required": ["id", "ownerId", "channel", "purchaseDate", "inputMode", "itemCount", "createdAt"]
+      "required": ["id", "ownerId", "channel", "timeZone", "purchaseDate", "inputMode", "itemCount", "createdAt"]
     },
     "TrackedItem": {
       "title": "Tracked Item",
@@ -43,27 +45,29 @@
         "id": { "type": "string", "maxLength": 128 },
         "receiptId": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "maxLength": 128 },
-        "channel": { "type": "string", "maxLength": 16 },
-        "warehouseId": { "type": "string", "maxLength": 6 },
-        "zipCode": { "type": "string", "maxLength": 5 },
-        "itemNumber": { "type": "string", "pattern": "^[0-9]{4,12}$", "maxLength": 12 },
+        "channel": { "type": "string", "enum": ["warehouse", "online"] },
+        "warehouseId": { "type": ["string", "null"], "maxLength": 6 },
+        "zipCode": { "type": ["string", "null"], "maxLength": 5 },
+        "timeZone": { "type": "string", "maxLength": 64 },
+        "itemNumber": { "type": "string", "pattern": "^[0-9]{4,10}$", "maxLength": 10 },
+        "productUrlId": { "type": ["string", "null"], "maxLength": 20 },
         "name": { "type": "string", "maxLength": 120 },
-        "qty": { "type": "integer" },
-        "unitPricePaid": { "type": "number" },
-        "instantSavingsPerUnit": { "type": "number" },
-        "netUnitPricePaid": { "type": "number" },
+        "qty": { "type": "integer", "minimum": 1, "maximum": 99 },
+        "unitPricePaid": { "type": "number", "minimum": 0.01, "maximum": 25000 },
+        "instantSavingsPerUnit": { "type": "number", "minimum": 0, "maximum": 25000 },
+        "netUnitPricePaid": { "type": "number", "minimum": 0, "maximum": 25000 },
         "taxable": { "type": "boolean" },
         "purchaseDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
         "eligibleUntil": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
         "claimDeadline": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
-        "latestPrice": { "type": "number" },
-        "latestRegularPrice": { "type": "number" },
-        "potentialSavings": { "type": "number" },
-        "promoText": { "type": "string", "maxLength": 300 },
-        "promoStart": { "type": "string", "maxLength": 40 },
-        "promoEnd": { "type": "string", "maxLength": 40 },
-        "status": { "type": "string", "maxLength": 20 },
-        "lastCheckedAt": { "type": "string", "maxLength": 40 },
+        "latestPrice": { "type": ["number", "null"], "minimum": 0 },
+        "latestRegularPrice": { "type": ["number", "null"], "minimum": 0 },
+        "potentialSavings": { "type": "number", "minimum": 0 },
+        "promoText": { "type": ["string", "null"], "maxLength": 300 },
+        "promoStart": { "type": ["string", "null"], "maxLength": 40 },
+        "promoEnd": { "type": ["string", "null"], "maxLength": 40 },
+        "status": { "type": "string", "enum": ["tracking", "drop_found", "claimed", "dismissed", "expired"] },
+        "lastCheckedAt": { "type": ["string", "null"], "maxLength": 40 },
         "createdAt": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "maxLength": 40 }
       },
@@ -72,6 +76,7 @@
         "receiptId",
         "ownerId",
         "channel",
+        "timeZone",
         "itemNumber",
         "name",
         "qty",
@@ -90,61 +95,70 @@
     },
     "PriceCache": {
       "title": "Shared Price Cache",
-      "description": "Server-managed price cache keyed by channel__warehouseId__itemNumber.",
+      "description": "Server-only shared price cache keyed by channel__warehouseId__itemNumber.",
       "type": "object",
       "properties": {
         "cacheKey": { "type": "string", "maxLength": 64 },
-        "channel": { "type": "string", "maxLength": 16 },
-        "warehouseId": { "type": "string", "maxLength": 6 },
-        "itemNumber": { "type": "string", "maxLength": 12 },
-        "currentPrice": { "type": "number" },
-        "regularPrice": { "type": "number" },
-        "promoText": { "type": "string", "maxLength": 300 },
-        "promoStart": { "type": "string", "maxLength": 40 },
-        "promoEnd": { "type": "string", "maxLength": 40 },
-        "source": { "type": "string", "maxLength": 32 },
-        "lastCheckStatus": { "type": "string", "maxLength": 16 },
+        "channel": { "type": "string", "enum": ["warehouse", "online"] },
+        "warehouseId": { "type": ["string", "null"], "maxLength": 6 },
+        "fetchedWarehouseId": { "type": ["string", "null"], "maxLength": 6 },
+        "itemNumber": { "type": "string", "maxLength": 10 },
+        "productUrlId": { "type": ["string", "null"], "maxLength": 20 },
+        "title": { "type": ["string", "null"], "maxLength": 200 },
+        "currency": { "type": "string", "enum": ["USD"] },
+        "currentPrice": { "type": ["number", "null"], "minimum": 0 },
+        "regularPrice": { "type": ["number", "null"], "minimum": 0 },
+        "promoText": { "type": ["string", "null"], "maxLength": 300 },
+        "promoStart": { "type": ["string", "null"], "maxLength": 40 },
+        "promoEnd": { "type": ["string", "null"], "maxLength": 40 },
+        "inStock": { "type": ["boolean", "null"] },
+        "source": { "type": "string", "enum": ["apify_vant47", "apify_sunny_eternity", "costco_jsonld"] },
+        "lastCheckStatus": { "type": "string", "enum": ["ok", "not_found", "error"] },
         "lastCheckedAt": { "type": "string", "maxLength": 40 }
       },
-      "required": ["cacheKey", "channel", "itemNumber", "source", "lastCheckStatus", "lastCheckedAt"]
+      "required": ["cacheKey", "channel", "itemNumber", "currency", "source", "lastCheckStatus", "lastCheckedAt"]
     },
-    "Alert": {
-      "title": "Price Alert",
-      "description": "Server-generated price drop or deadline reminder sent to owner.",
+    "PriceHistory": {
+      "title": "Price Observation History",
+      "description": "Server-only historical observations per cache key (Step 2).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
+        "cacheKey": { "type": "string", "maxLength": 64 },
+        "price": { "type": "number", "minimum": 0 },
+        "regularPrice": { "type": ["number", "null"], "minimum": 0 },
+        "promoStart": { "type": ["string", "null"], "maxLength": 40 },
+        "promoEnd": { "type": ["string", "null"], "maxLength": 40 },
+        "source": { "type": "string", "enum": ["apify_vant47", "apify_sunny_eternity", "costco_jsonld"] },
+        "observedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "cacheKey", "price", "source", "observedAt"]
+    },
+    "Alert": {
+      "title": "Price Alert",
+      "description": "Server-generated price drop or deadline reminder sent to owner (Step 2).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "dedupeKey": { "type": "string", "maxLength": 128 },
         "ownerId": { "type": "string", "maxLength": 128 },
+        "receiptId": { "type": "string", "maxLength": 128 },
         "trackedItemId": { "type": "string", "maxLength": 128 },
-        "type": { "type": "string", "maxLength": 24 },
-        "triggeredPrice": { "type": "number" },
-        "savingsAmount": { "type": "number" },
-        "deadlineDate": { "type": "string", "maxLength": 10 },
+        "type": { "type": "string", "enum": ["price_drop", "deadline_3d"] },
+        "triggeredPrice": { "type": "number", "minimum": 0 },
+        "savingsAmount": { "type": "number", "minimum": 0 },
+        "deadlineDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
         "sentAt": { "type": "string", "maxLength": 40 }
       },
-      "required": ["id", "ownerId", "trackedItemId", "type", "triggeredPrice", "savingsAmount", "deadlineDate", "sentAt"]
+      "required": ["id", "dedupeKey", "ownerId", "receiptId", "trackedItemId", "type", "triggeredPrice", "savingsAmount", "deadlineDate", "sentAt"]
     }
   },
   "firestore": {
-    "/users/{userId}": {
-      "schema": "UserProfile",
-      "description": "Private user profiles and alert preferences."
-    },
-    "/receipts/{receiptId}": {
-      "schema": "Receipt",
-      "description": "Sanitized receipts owned by a single user (no images stored)."
-    },
-    "/trackedItems/{itemId}": {
-      "schema": "TrackedItem",
-      "description": "Per-user 30-day tracked items linked to receipts."
-    },
-    "/priceCache/{cacheKey}": {
-      "schema": "PriceCache",
-      "description": "Server-only shared cache for deduplicated daily price checks."
-    },
-    "/alerts/{alertId}": {
-      "schema": "Alert",
-      "description": "Server-generated per-user price drop and deadline alerts."
-    }
+    "/users/{userId}": { "schema": "UserProfile", "description": "Private user profiles and alert preferences." },
+    "/receipts/{receiptId}": { "schema": "Receipt", "description": "Sanitized receipts owned by a single user (no images stored)." },
+    "/trackedItems/{itemId}": { "schema": "TrackedItem", "description": "Per-user 30-day tracked items linked to receipts." },
+    "/priceCache/{cacheKey}": { "schema": "PriceCache", "description": "Server-only shared cache for deduplicated price checks." },
+    "/priceHistory/{obsId}": { "schema": "PriceHistory", "description": "Server-only historical price observations (Step 2)." },
+    "/alerts/{alertId}": { "schema": "Alert", "description": "Server-generated per-user price drop and deadline alerts." }
   }
 }
