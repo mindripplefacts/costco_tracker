@@ -19,20 +19,24 @@ rules_version = '2';
 //     createdAt (ISO-8601 string), updatedAt (ISO-8601 string)
 //   /priceCache/{cacheKey} -> server-only shared price cache (Admin SDK only)
 //   /priceHistory/{obsId} -> server-only price observation history (Admin SDK only, Step 2)
-//   /alerts/{alertId} -> server-generated per-user alerts with dedupeKey (Admin SDK writes only; owner read only)
+//   /alerts/{alertId} -> server-generated per-user alerts with dedupeKey & emailStatus (Admin SDK writes only; owner read only)
+//   /rateLimits/{docId} -> server-only persistent rate limit counters (Admin SDK only)
+//   /apifyUsage/{dayId} -> server-only daily Apify spend ledger (Admin SDK only)
+//   /apifyMonthly/{monthId} -> server-only monthly Apify spend ledger (Admin SDK only)
+//   /jobRuns/{dayId} -> server-only daily cron job lease/stats (Admin SDK only)
 //
 // Access Matrix (all mutations happen via verified /api/v1/* Express backend using Firebase Admin SDK):
 //   /users/{userId} -> get: owner; list/create/update/delete: denied from client
 //   /receipts/{receiptId} -> get/list: owner (ownerId == auth.uid); create/update/delete: denied from client
 //   /trackedItems/{itemId} -> get/list: owner (ownerId == auth.uid); create/update/delete: denied from client
-//   /priceCache/{cacheKey} -> all client reads/writes denied
-//   /priceHistory/{obsId} -> all client reads/writes denied
+//   /priceCache/{cacheKey}, /priceHistory/{obsId} -> all client reads/writes denied
+//   /rateLimits/{docId}, /apifyUsage/{dayId}, /apifyMonthly/{monthId}, /jobRuns/{dayId} -> all client reads/writes denied
 //   /alerts/{alertId} -> get/list: owner (ownerId == auth.uid); all client writes denied
 
 service cloud.firestore {
   match /databases/{database}/documents {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.get('email_verified', false) == true;
     }
 
     function isOwner(userId) {
@@ -45,13 +49,13 @@ service cloud.firestore {
     }
 
     match /receipts/{receiptId} {
-      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', null) == request.auth.uid;
       allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
       allow create, update, delete: if false;
     }
 
     match /trackedItems/{itemId} {
-      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', null) == request.auth.uid;
       allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
       allow create, update, delete: if false;
     }
@@ -64,8 +68,24 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /rateLimits/{docId} {
+      allow read, write: if false;
+    }
+
+    match /apifyUsage/{dayId} {
+      allow read, write: if false;
+    }
+
+    match /apifyMonthly/{monthId} {
+      allow read, write: if false;
+    }
+
+    match /jobRuns/{dayId} {
+      allow read, write: if false;
+    }
+
     match /alerts/{alertId} {
-      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', null) == request.auth.uid;
       allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
       allow create, update, delete: if false;
     }

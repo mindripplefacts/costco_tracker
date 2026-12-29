@@ -15,11 +15,10 @@ import {
   GLOBAL_MAX_SCANS_PER_DAY,
   MAX_PASTE_PER_DAY,
   MAX_SCANS_PER_DAY,
-  refundQuota,
-  reserveQuota,
 } from '../middleware/rateLimit.js';
 import { ExtractorError, extractReceiptFromImage, parsePastedReceiptText } from '../extractors/index.js';
 import { deleteAlertsForReceipt, deleteQueryInBatches } from '../services/firestoreOps.js';
+import { refundPersistentQuota, reservePersistentQuota } from '../services/ledger.js';
 
 const parseJsonParser = express.json({ limit: '6mb' });
 export const receiptsRouter = Router();
@@ -39,9 +38,16 @@ receiptsRouter.post('/parse', requireAuth, requireActiveCohort, parseJsonParser,
 
   const { imageDataUrl, pastedText, hintChannel, hintWarehouseId, hintPurchaseDate } = parsed.data;
   const hints = { hintChannel, hintWarehouseId, hintPurchaseDate };
+  const uidHash = hashUid(req.user.uid);
 
   if (pastedText) {
-    const pasteKey = reserveQuota(`paste:${req.user.uid}`, MAX_PASTE_PER_DAY);
+    let pasteKey;
+    try {
+      pasteKey = await reservePersistentQuota(`paste:${uidHash}`, MAX_PASTE_PER_DAY);
+    } catch (err) {
+      logEvent('ERROR', 'quota_check_failed', { requestId: req.requestId, errorCode: err?.code || 'unknown' });
+      return res.status(503).json({ error: 'Rate limit check unavailable. Try again shortly.', code: 'QUOTA_UNAVAILABLE' });
+    }
     if (!pasteKey) {
       return res.status(429).json({
         error: `Daily paste-parse limit reached (${MAX_PASTE_PER_DAY}/day). Try again tomorrow.`,
@@ -52,28 +58,36 @@ receiptsRouter.post('/parse', requireAuth, requireActiveCohort, parseJsonParser,
     return res.json({ draft, imageStored: false });
   }
 
-  const userKey = reserveQuota(`scan:${req.user.uid}`, MAX_SCANS_PER_DAY);
-  if (!userKey) {
-    return res.status(429).json({
-      error: `Daily photo-scan limit reached (${MAX_SCANS_PER_DAY}/day). Use Paste/Type mode or try again tomorrow.`,
-      code: 'RATE_LIMITED',
-    });
-  }
-  const globalKey = reserveQuota('scan:GLOBAL', GLOBAL_MAX_SCANS_PER_DAY);
-  if (!globalKey) {
-    refundQuota(userKey);
-    return res.status(429).json({
-      error: 'Daily photo-scan capacity reached. Please use Paste/Type mode or try again tomorrow.',
-      code: 'GLOBAL_RATE_LIMITED',
-    });
+  let userKey = null;
+  let globalKey = null;
+  try {
+    userKey = await reservePersistentQuota(`scan:${uidHash}`, MAX_SCANS_PER_DAY);
+    if (!userKey) {
+      return res.status(429).json({
+        error: `Daily photo-scan limit reached (${MAX_SCANS_PER_DAY}/day). Use Paste/Type mode or try again tomorrow.`,
+        code: 'RATE_LIMITED',
+      });
+    }
+    globalKey = await reservePersistentQuota('scan:GLOBAL', GLOBAL_MAX_SCANS_PER_DAY);
+    if (!globalKey) {
+      await refundPersistentQuota(userKey);
+      return res.status(429).json({
+        error: 'Daily photo-scan capacity reached. Please use Paste/Type mode or try again tomorrow.',
+        code: 'GLOBAL_RATE_LIMITED',
+      });
+    }
+  } catch (err) {
+    if (userKey) await refundPersistentQuota(userKey);
+    logEvent('ERROR', 'quota_check_failed', { requestId: req.requestId, errorCode: err?.code || 'unknown' });
+    return res.status(503).json({ error: 'Rate limit check unavailable. Try again shortly.', code: 'QUOTA_UNAVAILABLE' });
   }
 
   try {
     const draft = await extractReceiptFromImage(imageDataUrl, hints);
     return res.json({ draft, imageStored: false });
   } catch (err) {
-    refundQuota(userKey);
-    refundQuota(globalKey);
+    await refundPersistentQuota(userKey);
+    await refundPersistentQuota(globalKey);
     if (err instanceof ExtractorError) {
       return res.status(err.statusCode).json({ error: err.message, code: err.code });
     }

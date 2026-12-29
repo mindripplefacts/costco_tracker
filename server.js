@@ -8,6 +8,8 @@ import { healthRouter } from './server/routes/health.js';
 import { meRouter } from './server/routes/me.js';
 import { receiptsRouter } from './server/routes/receipts.js';
 import { itemsRouter } from './server/routes/items.js';
+import { jobsRouter } from './server/routes/jobs.js';
+import { unsubscribeRouter } from './server/routes/unsubscribe.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, 'dist');
@@ -36,6 +38,8 @@ app.use('/api/v1/health', healthRouter);
 app.use('/api/v1/me', meRouter);
 app.use('/api/v1/receipts', receiptsRouter);
 app.use('/api/v1/tracked-items', itemsRouter);
+app.use('/api/v1/jobs', jobsRouter);
+app.use('/api/v1/unsubscribe', express.urlencoded({ extended: false, limit: '8kb' }), unsubscribeRouter);
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found', code: 'NOT_FOUND' });

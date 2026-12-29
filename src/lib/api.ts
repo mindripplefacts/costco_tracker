@@ -104,14 +104,20 @@ export function saveReceipt(
   });
 }
 
-export function listTrackedItems(): Promise<{ items: TrackedItemRecord[] }> {
+export interface EnrichedTrackedItem extends TrackedItemRecord {
+  daysLeft?: number;
+  isUrgent?: boolean;
+  claimInstructions?: string;
+}
+
+export function listTrackedItems(): Promise<{ items: EnrichedTrackedItem[] }> {
   return apiFetch('/api/v1/tracked-items');
 }
 
 export function updateTrackedItem(
   id: string,
   patch: Partial<Pick<TrackedItemRecord, 'name' | 'qty' | 'unitPricePaid' | 'instantSavingsPerUnit' | 'taxable' | 'status'>>
-): Promise<{ item: TrackedItemRecord }> {
+): Promise<{ item: EnrichedTrackedItem }> {
   return apiFetch(`/api/v1/tracked-items/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     body: JSON.stringify(patch),

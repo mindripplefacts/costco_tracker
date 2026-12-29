@@ -12,6 +12,37 @@ import { deleteAlertsForTrackedItem } from '../services/firestoreOps.js';
 
 export const itemsRouter = Router();
 
+function enrichTrackedItem(item) {
+  if (!item || !item.purchaseDate) return item;
+  const elig = evaluateEligibility({
+    channel: item.channel,
+    warehouseId: item.warehouseId,
+    purchaseDate: item.purchaseDate,
+    qty: item.qty,
+    unitPricePaid: item.unitPricePaid,
+    instantSavingsPerUnit: item.instantSavingsPerUnit,
+    latestSameChannelPrice: item.latestPrice,
+    promoStart: item.promoStart,
+    promoEnd: item.promoEnd,
+    timeZone: item.timeZone,
+  });
+  const effectiveStatus =
+    item.status === 'claimed' || item.status === 'dismissed'
+      ? item.status
+      : elig.isExpired
+        ? 'expired'
+        : item.status;
+  return {
+    ...item,
+    status: effectiveStatus,
+    claimDeadline: elig.claimDeadline,
+    daysLeft: elig.daysLeft,
+    isUrgent: effectiveStatus === 'drop_found' && elig.isUrgent,
+    potentialSavings: effectiveStatus === 'expired' ? 0 : item.potentialSavings,
+    claimInstructions: elig.claimInstructions,
+  };
+}
+
 itemsRouter.get('/', requireAuth, async (req, res) => {
   try {
     const snap = await db
@@ -20,7 +51,7 @@ itemsRouter.get('/', requireAuth, async (req, res) => {
       .orderBy('claimDeadline', 'asc')
       .limit(500)
       .get();
-    return res.json({ items: snap.docs.map((d) => d.data()) });
+    return res.json({ items: snap.docs.map((d) => enrichTrackedItem(d.data())) });
   } catch (err) {
     logEvent('ERROR', 'list_items_failed', { requestId: req.requestId, errorCode: err?.code || 'unknown' });
     return res.status(500).json({ error: 'Failed to fetch tracked items', code: 'INTERNAL_ERROR' });
@@ -50,11 +81,24 @@ itemsRouter.patch('/:id', requireAuth, async (req, res) => {
         return { status: 403, error: 'Forbidden', code: 'FORBIDDEN' };
       }
 
+      const eligPre = evaluateEligibility({
+        channel: existing.channel,
+        warehouseId: existing.warehouseId,
+        purchaseDate: existing.purchaseDate,
+        qty: existing.qty,
+        unitPricePaid: existing.unitPricePaid,
+        instantSavingsPerUnit: existing.instantSavingsPerUnit,
+        latestSameChannelPrice: existing.latestPrice,
+        promoStart: existing.promoStart,
+        promoEnd: existing.promoEnd,
+        timeZone: existing.timeZone,
+      });
+
       const editingPricing =
         parsed.data.qty !== undefined ||
         parsed.data.unitPricePaid !== undefined ||
         parsed.data.instantSavingsPerUnit !== undefined;
-      if (editingPricing && (existing.status === 'claimed' || existing.status === 'expired')) {
+      if (editingPricing && (existing.status === 'claimed' || existing.status === 'expired' || eligPre.isExpired)) {
         return {
           status: 409,
           error: 'Cannot edit pricing on a claimed or expired item.',
@@ -92,7 +136,7 @@ itemsRouter.patch('/:id', requireAuth, async (req, res) => {
 
       let nextStatus = existing.status;
       if (parsed.data.status) {
-        if (existing.status === 'expired' && parsed.data.status === 'tracking') {
+        if ((existing.status === 'expired' || elig.isExpired) && parsed.data.status === 'tracking') {
           return {
             status: 409,
             error: 'Cannot reopen an expired 30-day item.',
@@ -125,7 +169,7 @@ itemsRouter.patch('/:id', requireAuth, async (req, res) => {
     if (outcome.status !== 200) {
       return res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
     }
-    return res.json({ item: outcome.item });
+    return res.json({ item: enrichTrackedItem(outcome.item) });
   } catch (err) {
     logEvent('ERROR', 'patch_item_failed', { requestId: req.requestId, errorCode: err?.code || 'unknown' });
     return res.status(500).json({ error: 'Failed to update item', code: 'INTERNAL_ERROR' });
@@ -148,20 +192,25 @@ itemsRouter.delete('/:id', requireAuth, async (req, res) => {
       }
 
       let rcptRef = null;
+      let rcptExists = false;
       let remainingCount = null;
       if (existing.receiptId && DOC_ID_RE.test(existing.receiptId)) {
-        const siblingsSnap = await tx.get(
-          db
-            .collection('trackedItems')
-            .where('ownerId', '==', req.user.uid)
-            .where('receiptId', '==', existing.receiptId)
-        );
-        remainingCount = siblingsSnap.docs.filter((d) => d.id !== req.params.id).length;
         rcptRef = db.collection('receipts').doc(existing.receiptId);
+        const [siblingsSnap, rcptSnap] = await Promise.all([
+          tx.get(
+            db
+              .collection('trackedItems')
+              .where('ownerId', '==', req.user.uid)
+              .where('receiptId', '==', existing.receiptId)
+          ),
+          tx.get(rcptRef),
+        ]);
+        rcptExists = rcptSnap.exists;
+        remainingCount = siblingsSnap.docs.filter((d) => d.id !== req.params.id).length;
       }
 
       tx.delete(ref);
-      if (rcptRef !== null) {
+      if (rcptRef !== null && rcptExists) {
         if (remainingCount === 0) {
           tx.delete(rcptRef);
         } else {
@@ -174,7 +223,14 @@ itemsRouter.delete('/:id', requireAuth, async (req, res) => {
     if (outcome.status !== 200) {
       return res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
     }
-    await deleteAlertsForTrackedItem(req.user.uid, req.params.id);
+    try {
+      await deleteAlertsForTrackedItem(req.user.uid, req.params.id);
+    } catch (cleanErr) {
+      logEvent('WARNING', 'delete_item_alerts_cleanup_failed', {
+        requestId: req.requestId,
+        errorCode: cleanErr?.code || 'unknown',
+      });
+    }
     return res.json({ ok: true });
   } catch (err) {
     logEvent('ERROR', 'delete_item_failed', { requestId: req.requestId, errorCode: err?.code || 'unknown' });

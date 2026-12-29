@@ -1,0 +1,53 @@
+name: Daily Price Check
+
+on:
+  schedule:
+    # 11:15 UTC = 6:15 AM EST / 7:15 AM EDT (daily)
+    - cron: '15 11 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (do not call Apify or send emails)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-price-check
+  cancel-in-progress: false
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Trigger Cloud Run price check job
+        env:
+          APP_URL: ${{ vars.APP_BASE_URL || 'https://costco-tracker-226626370412.us-east1.run.app' }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::notice::CRON_SECRET secret is not set yet; skipping scheduled price check."
+            exit 0
+          fi
+          case "$DRY_RUN" in
+            true|false) ;;
+            *) echo "::error::Invalid dry_run input"; exit 1 ;;
+          esac
+          payload="{\"dryRun\":${DRY_RUN}}"
+          http_code=$(curl -sS -o /tmp/job_resp.json -w "%{http_code}" \
+            -X POST "${APP_URL%/}/api/v1/jobs/check-prices" \
+            -H "Content-Type: application/json" \
+            -H "X-Cron-Secret: ${CRON_SECRET}" \
+            -d "$payload" \
+            --max-time 240)
+          echo "HTTP status: ${http_code}"
+          cat /tmp/job_resp.json
+          echo ""
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            exit 1
+          fi

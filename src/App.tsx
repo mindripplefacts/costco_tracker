@@ -3,17 +3,15 @@ import {
   Camera,
   CheckCircle2,
   ClipboardPaste,
-  Download,
   ExternalLink,
   LogIn,
   PlusCircle,
   ReceiptText,
   Settings,
   Shield,
-  Trash2,
   X,
 } from 'lucide-react';
-import type { Channel, InputMode, ParsedReceiptDraft, TrackedItemRecord } from '@core/types';
+import type { Channel, InputMode, ParsedReceiptDraft, TrackedItemStatus } from '@core/types';
 import { getTodayIso } from '@core/eligibility';
 import {
   auth,
@@ -34,11 +32,16 @@ import {
   parseReceipt,
   saveReceipt,
   updateProfile,
+  updateTrackedItem,
+  type EnrichedTrackedItem,
   type HealthResponse,
   type UserProfile,
 } from './lib/api';
 import { ReceiptCropper } from './components/ReceiptCropper';
 import { ReviewItems } from './components/ReviewItems';
+import { TrackedView } from './components/TrackedView';
+import { SettingsView } from './components/SettingsView';
+import { LegalModal } from './components/LegalModal';
 
 type View = 'add' | 'tracked' | 'settings';
 type AddStep = 'choose' | 'crop' | 'review';
@@ -87,7 +90,7 @@ export const App: React.FC = () => {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [tracked, setTracked] = useState<TrackedItemRecord[]>([]);
+  const [tracked, setTracked] = useState<EnrichedTrackedItem[]>([]);
   const [trackedError, setTrackedError] = useState<string | null>(null);
   const [loadingTracked, setLoadingTracked] = useState(false);
   const [settingsWarehouse, setSettingsWarehouse] = useState('');
@@ -335,7 +338,49 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleDeleteItem = async (item: TrackedItemRecord) => {
+  const handleStatusChange = async (
+    item: EnrichedTrackedItem,
+    status: Extract<TrackedItemStatus, 'claimed' | 'dismissed' | 'tracking'>
+  ) => {
+    if (deletingId) return;
+    setDeletingId(item.id);
+    setErrorMsg(null);
+    try {
+      const res = await updateTrackedItem(item.id, { status });
+      setTracked((prev) => prev.map((it) => (it.id === item.id ? res.item : it)));
+      setStatusMsg(
+        status === 'claimed'
+          ? `Marked "${item.name}" as claimed.`
+          : status === 'dismissed'
+            ? `Dismissed "${item.name}".`
+            : `Restored "${item.name}" to tracking.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update item.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleEditItem = async (
+    item: EnrichedTrackedItem,
+    patch: { name: string; qty: number; unitPricePaid: number; instantSavingsPerUnit: number }
+  ): Promise<string | null> => {
+    setDeletingId(item.id);
+    setErrorMsg(null);
+    try {
+      const res = await updateTrackedItem(item.id, patch);
+      setTracked((prev) => prev.map((it) => (it.id === item.id ? res.item : it)));
+      setStatusMsg(`Updated "${res.item.name}".`);
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : 'Could not update item.';
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleDeleteItem = async (item: EnrichedTrackedItem) => {
     if (deletingId) return;
     if (!window.confirm(`Remove "${item.name}" from tracking?`)) return;
     setDeletingId(item.id);
@@ -689,191 +734,41 @@ export const App: React.FC = () => {
         )}
 
         {view === 'tracked' && (
-          <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-slate-900">Your tracked items</h2>
-              <button
-                type="button"
-                onClick={() => {
-                  switchView('add');
-                  setAddStep('choose');
-                }}
-                className="min-h-[44px] px-2 text-sm font-semibold text-emerald-700 hover:underline"
-              >
-                + Add receipt
-              </button>
-            </div>
-
-            {!user ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center space-y-3">
-                <p className="text-sm text-slate-600">Sign in with Google to view your saved receipts and 30-day items.</p>
-                <button
-                  type="button"
-                  onClick={() => ensureSignedIn()}
-                  className="min-h-[44px] px-5 rounded-xl bg-emerald-600 text-white text-sm font-semibold"
-                >
-                  Sign in with Google
-                </button>
-              </div>
-            ) : loadingTracked ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-                Loading your tracked items…
-              </div>
-            ) : trackedError ? (
-              <div role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800 space-y-2">
-                <p>{trackedError}</p>
-                <button
-                  type="button"
-                  onClick={loadTracked}
-                  className="font-semibold underline"
-                >
-                  Retry
-                </button>
-              </div>
-            ) : tracked.length === 0 ? (
-              <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-                No items tracked yet. Add a receipt to start watching 30-day price drops.
-              </div>
-            ) : (
-              <div className="space-y-2.5">
-                {tracked.map((it) => (
-                  <div
-                    key={it.id}
-                    className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-semibold text-slate-900 text-sm">{it.name}</span>
-                        <span className="rounded-full bg-slate-100 text-slate-600 text-[11px] font-medium px-2 py-0.5">
-                          {it.channel === 'online' ? 'Costco.com' : `Whse #${it.warehouseId || '?'}`}
-                        </span>
-                        {it.status === 'drop_found' && (
-                          <span className="rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-semibold px-2 py-0.5">
-                            Save ${it.potentialSavings.toFixed(2)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
-                        <span className="font-mono">#{it.itemNumber}</span>
-                        <span>
-                          Paid <strong>${it.netUnitPricePaid.toFixed(2)}</strong>
-                          {it.qty > 1 ? ` × ${it.qty}` : ''}
-                          {it.instantSavingsPerUnit > 0 ? ` (after $${it.instantSavingsPerUnit.toFixed(2)} off)` : ''}
-                        </span>
-                        <span>Claim by {it.claimDeadline || it.eligibleUntil}</span>
-                      </div>
-                      <div className="text-[11px] text-emerald-700 font-medium">
-                        {it.latestPrice !== null
-                          ? `Latest check: $${it.latestPrice.toFixed(2)}`
-                          : 'Queued for automated price check'}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={deletingId === it.id}
-                      aria-label={`Remove ${it.name}`}
-                      onClick={() => handleDeleteItem(it)}
-                      className="w-[44px] h-[44px] flex items-center justify-center text-slate-400 hover:text-rose-600 rounded-lg shrink-0 disabled:opacity-40"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+          <TrackedView
+            signedIn={Boolean(user)}
+            loading={loadingTracked}
+            error={trackedError}
+            items={tracked}
+            busyId={deletingId}
+            onSignIn={() => {
+              ensureSignedIn();
+            }}
+            onAddReceipt={() => {
+              switchView('add');
+              setAddStep('choose');
+            }}
+            onRetry={loadTracked}
+            onStatusChange={handleStatusChange}
+            onEditItem={handleEditItem}
+            onDeleteItem={handleDeleteItem}
+          />
         )}
 
         {view === 'settings' && user && (
-          <section className="space-y-4">
-            <h2 className="text-lg font-bold text-slate-900">Account &amp; privacy</h2>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
-              <div className="text-sm">
-                <span className="text-slate-500">Signed in as: </span>
-                <span className="font-medium text-slate-900">{user.email}</span>
-              </div>
-              <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={Boolean(profile?.emailAlertsEnabled)}
-                  onChange={(e) => handleToggleEmailAlerts(e.target.checked)}
-                  className="mt-1 rounded border-slate-300 w-4 h-4"
-                />
-                <span>
-                  <span className="font-medium block">Send price-drop email alerts</span>
-                  <span className="text-xs text-slate-500">
-                    Optional. You can turn alerts off anytime (every email also includes an unsubscribe link).
-                  </span>
-                </span>
-              </label>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
-                <div>
-                  <label htmlFor="default-wh" className="block text-xs font-semibold text-slate-700 mb-1">
-                    Default warehouse #
-                  </label>
-                  <input
-                    id="default-wh"
-                    type="text"
-                    inputMode="numeric"
-                    placeholder="e.g. 1206"
-                    value={settingsWarehouse}
-                    onChange={(e) => setSettingsWarehouse(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    className="w-full h-[44px] rounded-lg border border-slate-300 px-3"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="default-zip" className="block text-xs font-semibold text-slate-700 mb-1">
-                    Default ZIP code
-                  </label>
-                  <input
-                    id="default-zip"
-                    type="text"
-                    inputMode="numeric"
-                    placeholder="e.g. 27523"
-                    value={settingsZip}
-                    onChange={(e) => setSettingsZip(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                    className="w-full h-[44px] rounded-lg border border-slate-300 px-3"
-                  />
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={handleSaveDefaults}
-                className="w-full min-h-[44px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold"
-              >
-                Save defaults
-              </button>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
-              <h3 className="font-semibold text-sm text-slate-900">Your data</h3>
-              <button
-                type="button"
-                onClick={handleExportData}
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-medium text-slate-800 flex items-center justify-center gap-2"
-              >
-                <Download className="w-4 h-4" />
-                Export my data (JSON)
-              </button>
-              <button
-                type="button"
-                onClick={() => signOutUser().then(() => setView('add'))}
-                className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white text-sm font-medium text-slate-700"
-              >
-                Sign out
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleDeleteAccount}
-                className="w-full min-h-[44px] rounded-xl border border-rose-300 bg-rose-50 text-sm font-semibold text-rose-700 disabled:opacity-50"
-              >
-                Delete account &amp; all data
-              </button>
-            </div>
-          </section>
+          <SettingsView
+            userEmail={user.email}
+            profile={profile}
+            settingsWarehouse={settingsWarehouse}
+            settingsZip={settingsZip}
+            busy={busy}
+            onChangeWarehouse={setSettingsWarehouse}
+            onChangeZip={setSettingsZip}
+            onToggleEmailAlerts={handleToggleEmailAlerts}
+            onSaveDefaults={handleSaveDefaults}
+            onExportData={handleExportData}
+            onSignOut={() => signOutUser().then(() => setView('add'))}
+            onDeleteAccount={handleDeleteAccount}
+          />
         )}
 
         {/* Non-affiliation disclaimer + Privacy/Terms links */}
@@ -920,54 +815,11 @@ export const App: React.FC = () => {
 
       {/* Accessible Privacy Policy / Terms dialog synced with /privacy and /terms */}
       {legalDoc && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/60 p-4 flex items-center justify-center"
-          onClick={() => openLegalDoc(null)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="legal-dialog-title"
-            className="bg-white rounded-2xl max-w-lg w-full max-h-[80vh] overflow-y-auto p-5 space-y-3 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <h2 id="legal-dialog-title" className="text-base font-bold text-slate-900">
-                {legalDoc === 'privacy' ? 'Privacy Policy (Summary)' : 'Terms of Use (Summary)'}
-              </h2>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => openLegalDoc(null)}
-                className="w-[44px] h-[44px] flex items-center justify-center text-slate-500"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            {legalDoc === 'privacy' ? (
-              <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
-                <p><strong>What we store:</strong> Your Google Sign-In user ID, verified email, alert preference, and sanitized receipt line items (warehouse #, purchase date, item #, name, quantity, price paid, discount, tax flag).</p>
-                <p><strong>Receipt photos:</strong> Photos are cropped/masked locally on your device, transmitted over HTTPS in memory only, and never written to disk, storage, or logs. We recommend covering or cropping out membership numbers, barcodes, card digits, and cashier names.</p>
-                <p><strong>Third-party processors:</strong> Hosting and authentication run on Google Cloud / Firebase. Optional photo scanning sends only the cropped image to the active AI processor disclosed on the scan screen ({health?.processorName || 'configured AI provider'}). Email alerts (opt-in) will use Resend.</p>
-                <p><strong>Operational logs:</strong> Standard hosting infrastructure logs request metadata (IP address, timestamp, user-agent) temporarily for security and reliability.</p>
-                <p><strong>Your rights:</strong> Export your data or permanently delete your account and all saved records anytime under <strong>Account</strong>.</p>
-              </div>
-            ) : (
-              <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
-                <p><strong>No affiliation:</strong> This is an independent utility not affiliated with, endorsed by, or sponsored by Costco Wholesale Corporation.</p>
-                <p><strong>Estimates only:</strong> 30-day eligibility dates, promo deadlines, and price-drop amounts are informational estimates. Costco determines final price-adjustment eligibility (active membership, same channel/warehouse, receipt requirement, and clearance/manager discretion apply).</p>
-                <p><strong>As-is service:</strong> Provided for personal, non-commercial use (18+) with no uptime or refund guarantees. Do not upload sensitive documents beyond redacted receipt line items.</p>
-              </div>
-            )}
-            <button
-              type="button"
-              onClick={() => openLegalDoc(null)}
-              className="w-full min-h-[44px] rounded-xl bg-slate-900 text-white text-sm font-semibold"
-            >
-              Close
-            </button>
-          </div>
-        </div>
+        <LegalModal
+          doc={legalDoc}
+          processorName={health?.processorName}
+          onClose={() => openLegalDoc(null)}
+        />
       )}
     </div>
   );

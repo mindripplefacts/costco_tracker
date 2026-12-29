@@ -148,9 +148,68 @@
         "triggeredPrice": { "type": "number", "minimum": 0 },
         "savingsAmount": { "type": "number", "minimum": 0 },
         "deadlineDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "emailStatus": { "type": "string", "enum": ["sent", "skipped_opt_out", "skipped_unconfigured", "failed"] },
         "sentAt": { "type": "string", "maxLength": 40 }
       },
-      "required": ["id", "dedupeKey", "ownerId", "receiptId", "trackedItemId", "type", "triggeredPrice", "savingsAmount", "deadlineDate", "sentAt"]
+      "required": ["id", "dedupeKey", "ownerId", "receiptId", "trackedItemId", "type", "triggeredPrice", "savingsAmount", "deadlineDate", "emailStatus", "sentAt"]
+    },
+    "RateLimit": {
+      "title": "Rate Limit Counter",
+      "description": "Server-only persistent daily rate-limit counter keyed by hashed bucket__YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "bucket": { "type": "string", "maxLength": 100 },
+        "day": { "type": "string", "maxLength": 10 },
+        "count": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["bucket", "day", "count", "updatedAt"]
+    },
+    "ApifyUsage": {
+      "title": "Daily Apify Usage Ledger",
+      "description": "Server-only daily spend and item tracking for price scraper caps.",
+      "type": "object",
+      "properties": {
+        "day": { "type": "string", "maxLength": 10 },
+        "itemsRequested": { "type": "integer", "minimum": 0 },
+        "runs": { "type": "integer", "minimum": 0 },
+        "estimatedCostUsd": { "type": "number", "minimum": 0 },
+        "reportedUsageUsd": { "type": "number", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["day", "itemsRequested", "estimatedCostUsd", "updatedAt"]
+    },
+    "ApifyMonthly": {
+      "title": "Monthly Apify Usage Ledger",
+      "description": "Server-only monthly spend ceiling tracking for price scraper caps.",
+      "type": "object",
+      "properties": {
+        "month": { "type": "string", "maxLength": 7 },
+        "itemsRequested": { "type": "integer", "minimum": 0 },
+        "runs": { "type": "integer", "minimum": 0 },
+        "estimatedCostUsd": { "type": "number", "minimum": 0 },
+        "reportedUsageUsd": { "type": "number", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["month", "itemsRequested", "estimatedCostUsd", "updatedAt"]
+    },
+    "JobRun": {
+      "title": "Daily Job Run Lease",
+      "description": "Server-only daily price-check job lease and non-PII execution summary.",
+      "type": "object",
+      "properties": {
+        "day": { "type": "string", "maxLength": 10 },
+        "status": { "type": "string", "enum": ["running", "completed", "failed"] },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "leaseUntil": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "stats": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["day", "status", "updatedAt"]
     }
   },
   "firestore": {
@@ -158,7 +217,11 @@
     "/receipts/{receiptId}": { "schema": "Receipt", "description": "Sanitized receipts owned by a single user (no images stored)." },
     "/trackedItems/{itemId}": { "schema": "TrackedItem", "description": "Per-user 30-day tracked items linked to receipts." },
     "/priceCache/{cacheKey}": { "schema": "PriceCache", "description": "Server-only shared cache for deduplicated price checks." },
-    "/priceHistory/{obsId}": { "schema": "PriceHistory", "description": "Server-only historical price observations (Step 2)." },
-    "/alerts/{alertId}": { "schema": "Alert", "description": "Server-generated per-user price drop and deadline alerts." }
+    "/priceHistory/{obsId}": { "schema": "PriceHistory", "description": "Server-only historical price observations." },
+    "/alerts/{alertId}": { "schema": "Alert", "description": "Server-generated per-user price drop and deadline alerts." },
+    "/rateLimits/{docId}": { "schema": "RateLimit", "description": "Server-only persistent daily rate limits." },
+    "/apifyUsage/{dayId}": { "schema": "ApifyUsage", "description": "Server-only daily scraper usage ledger." },
+    "/apifyMonthly/{monthId}": { "schema": "ApifyMonthly", "description": "Server-only monthly scraper spend ledger." },
+    "/jobRuns/{dayId}": { "schema": "JobRun", "description": "Server-only cron job lease and run stats." }
   }
 }

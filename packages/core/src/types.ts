@@ -129,6 +129,8 @@ export interface PriceHistoryRecord {
   observedAt: string;
 }
 
+export type AlertEmailStatus = 'sent' | 'skipped_opt_out' | 'skipped_unconfigured' | 'failed';
+
 export interface AlertRecord {
   id: string;
   dedupeKey: string;
@@ -139,6 +141,7 @@ export interface AlertRecord {
   triggeredPrice: number;
   savingsAmount: number;
   deadlineDate: string;
+  emailStatus?: AlertEmailStatus;
   sentAt: string;
 }
 
