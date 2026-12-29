@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyC54eZXcydqMqhm0UzkfMgg2YlyUsUqPrk",
+  "appId": "1:226626370412:web:0893e0c903e697188a5149",
+  "authDomain": "verve-43zd3.firebaseapp.com",
+  "messagingSenderId": "226626370412",
+  "projectId": "secure-verve-43zd3",
+  "projectNumber": "226626370412",
+  "storageBucket": "secure-verve-43zd3.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "costco-tracker-db"
+}

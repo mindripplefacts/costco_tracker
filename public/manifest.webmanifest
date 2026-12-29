@@ -1,0 +1,17 @@
+{
+  "name": "Receipt Price Tracker",
+  "short_name": "PriceTrack",
+  "description": "Upload Costco receipts and catch 30-day price drops before the adjustment window closes.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

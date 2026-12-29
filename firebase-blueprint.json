@@ -1,0 +1,150 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private per-user preferences and alert settings (owner-only).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 320 },
+        "defaultWarehouseId": { "type": "string", "maxLength": 6 },
+        "defaultZip": { "type": "string", "maxLength": 5 },
+        "emailAlertsEnabled": { "type": "boolean" },
+        "cohortStatus": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "emailAlertsEnabled", "cohortStatus", "createdAt", "updatedAt"]
+    },
+    "Receipt": {
+      "title": "Receipt",
+      "description": "Sanitized receipt header without image or PII fields.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "channel": { "type": "string", "maxLength": 16 },
+        "warehouseId": { "type": "string", "maxLength": 6 },
+        "zipCode": { "type": "string", "maxLength": 5 },
+        "purchaseDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "inputMode": { "type": "string", "maxLength": 16 },
+        "subtotal": { "type": "number" },
+        "tax": { "type": "number" },
+        "itemCount": { "type": "integer" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "ownerId", "channel", "purchaseDate", "inputMode", "itemCount", "createdAt"]
+    },
+    "TrackedItem": {
+      "title": "Tracked Item",
+      "description": "Purchased line item tracked for 30-day same-channel price adjustments.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "receiptId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "channel": { "type": "string", "maxLength": 16 },
+        "warehouseId": { "type": "string", "maxLength": 6 },
+        "zipCode": { "type": "string", "maxLength": 5 },
+        "itemNumber": { "type": "string", "pattern": "^[0-9]{4,12}$", "maxLength": 12 },
+        "name": { "type": "string", "maxLength": 120 },
+        "qty": { "type": "integer" },
+        "unitPricePaid": { "type": "number" },
+        "instantSavingsPerUnit": { "type": "number" },
+        "netUnitPricePaid": { "type": "number" },
+        "taxable": { "type": "boolean" },
+        "purchaseDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "eligibleUntil": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "claimDeadline": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "latestPrice": { "type": "number" },
+        "latestRegularPrice": { "type": "number" },
+        "potentialSavings": { "type": "number" },
+        "promoText": { "type": "string", "maxLength": 300 },
+        "promoStart": { "type": "string", "maxLength": 40 },
+        "promoEnd": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 20 },
+        "lastCheckedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "id",
+        "receiptId",
+        "ownerId",
+        "channel",
+        "itemNumber",
+        "name",
+        "qty",
+        "unitPricePaid",
+        "instantSavingsPerUnit",
+        "netUnitPricePaid",
+        "taxable",
+        "purchaseDate",
+        "eligibleUntil",
+        "claimDeadline",
+        "potentialSavings",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PriceCache": {
+      "title": "Shared Price Cache",
+      "description": "Server-managed price cache keyed by channel__warehouseId__itemNumber.",
+      "type": "object",
+      "properties": {
+        "cacheKey": { "type": "string", "maxLength": 64 },
+        "channel": { "type": "string", "maxLength": 16 },
+        "warehouseId": { "type": "string", "maxLength": 6 },
+        "itemNumber": { "type": "string", "maxLength": 12 },
+        "currentPrice": { "type": "number" },
+        "regularPrice": { "type": "number" },
+        "promoText": { "type": "string", "maxLength": 300 },
+        "promoStart": { "type": "string", "maxLength": 40 },
+        "promoEnd": { "type": "string", "maxLength": 40 },
+        "source": { "type": "string", "maxLength": 32 },
+        "lastCheckStatus": { "type": "string", "maxLength": 16 },
+        "lastCheckedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["cacheKey", "channel", "itemNumber", "source", "lastCheckStatus", "lastCheckedAt"]
+    },
+    "Alert": {
+      "title": "Price Alert",
+      "description": "Server-generated price drop or deadline reminder sent to owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "trackedItemId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 24 },
+        "triggeredPrice": { "type": "number" },
+        "savingsAmount": { "type": "number" },
+        "deadlineDate": { "type": "string", "maxLength": 10 },
+        "sentAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "ownerId", "trackedItemId", "type", "triggeredPrice", "savingsAmount", "deadlineDate", "sentAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "Private user profiles and alert preferences."
+    },
+    "/receipts/{receiptId}": {
+      "schema": "Receipt",
+      "description": "Sanitized receipts owned by a single user (no images stored)."
+    },
+    "/trackedItems/{itemId}": {
+      "schema": "TrackedItem",
+      "description": "Per-user 30-day tracked items linked to receipts."
+    },
+    "/priceCache/{cacheKey}": {
+      "schema": "PriceCache",
+      "description": "Server-only shared cache for deduplicated daily price checks."
+    },
+    "/alerts/{alertId}": {
+      "schema": "Alert",
+      "description": "Server-generated per-user price drop and deadline alerts."
+    }
+  }
+}

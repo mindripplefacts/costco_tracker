@@ -1,0 +1,8 @@
+node_modules/
+dist/
+packages/*/dist/
+.env*
+!.env.example
+*.log
+.DS_Store
+spike_report.json

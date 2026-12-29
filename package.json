@@ -1,0 +1,33 @@
+{
+  "name": "costco-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build:core": "tsc -p packages/core/tsconfig.json",
+    "build:web": "vite build",
+    "build": "npm run build:core && npm run build:web",
+    "start": "node server.js",
+    "test": "bun test packages/core/tests/core.test.ts"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "express": "^4.21.2",
+    "firebase": "^11.4.0",
+    "firebase-admin": "^13.2.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^4.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1"
+  }
+}

@@ -1,0 +1,79 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   /users/{userId} -> uid (string), email (string|null), defaultWarehouseId (string|null, <=6),
+//     defaultZip (string|null, 5 digits), emailAlertsEnabled (bool), cohortStatus ('active'|'invited'|'paused'),
+//     createdAt (ISO-8601 UTC string), updatedAt (ISO-8601 UTC string)
+//   /receipts/{receiptId} -> id (string), ownerId (string), channel ('warehouse'|'online'),
+//     warehouseId (string|null, <=6), zipCode (string|null, 5 digits), purchaseDate (YYYY-MM-DD),
+//     inputMode ('camera'|'manual'|'paste'), subtotal (number|null), tax (number|null), itemCount (int 1..80), createdAt (string)
+//   /trackedItems/{itemId} -> id (string), receiptId (string), ownerId (string),
+//     channel ('warehouse'|'online'), warehouseId (string|null), zipCode (string|null),
+//     itemNumber (4..12 digits), name (string <=120), qty (int 1..99), unitPricePaid (number >0),
+//     instantSavingsPerUnit (number >=0), netUnitPricePaid (number >=0), taxable (bool),
+//     purchaseDate (YYYY-MM-DD), eligibleUntil (YYYY-MM-DD), claimDeadline (YYYY-MM-DD),
+//     latestPrice (number|null), latestRegularPrice (number|null), potentialSavings (number >=0),
+//     promoText (string|null), promoStart (string|null), promoEnd (string|null),
+//     status ('tracking'|'drop_found'|'claimed'|'dismissed'|'expired'), lastCheckedAt (string|null),
+//     createdAt (string), updatedAt (string)
+//   /priceCache/{cacheKey} -> server-only shared price cache (Admin SDK only)
+//   /alerts/{alertId} -> server-generated per-user alerts (Admin SDK writes only; owner read only)
+//
+// Access Matrix (all mutations happen via verified /api/v1/* Express backend using Firebase Admin SDK):
+//   /users/{userId} -> get: owner; list/create/update/delete: denied from client (server Admin SDK only)
+//   /receipts/{receiptId} -> get/list: owner (ownerId == auth.uid); create/update/delete: denied from client
+//   /trackedItems/{itemId} -> get/list: owner (ownerId == auth.uid); create/update/delete: denied from client
+//   /priceCache/{cacheKey} -> all client reads/writes denied (server Admin SDK only)
+//   /alerts/{alertId} -> get/list: owner (ownerId == auth.uid); all client writes denied
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // All user profile writes go through the verified /api/v1/me endpoint (Admin SDK)
+    // so cohortStatus, verified email, createdAt, and cascading deletion stay strictly authoritative.
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+
+    // Receipts are written exclusively by the verified backend API (Admin SDK)
+    // to guarantee PII allow-list scrubbing and zero image persistence.
+    match /receipts/{receiptId} {
+      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    // Tracked items are written exclusively by the verified backend API (Admin SDK)
+    // so eligibility dates, net prices, latest prices, and savings stay authoritative.
+    match /trackedItems/{itemId} {
+      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    // Shared price cache is strictly server-side (Admin SDK only).
+    match /priceCache/{cacheKey} {
+      allow read, write: if false;
+    }
+
+    // Price alerts are created by the backend cron job; owners may read their own only.
+    match /alerts/{alertId} {
+      allow get: if isAuthenticated() && resource != null && resource.data.get('ownerId', '') == request.auth.uid;
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+
+    // Default deny for everything else.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
