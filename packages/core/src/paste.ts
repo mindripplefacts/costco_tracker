@@ -14,7 +14,7 @@ export interface ParseHints {
   hintPurchaseDate?: string;
 }
 
-const TOTAL_LINE_RE = /^\**\s*(?:TOTAL|AMOUNT\s+DUE)\b/i;
+const TOTAL_LINE_RE = /^\**\s*(?:TOTAL(?!\s+(?:NUMBER\s+OF|ITEMS\s+SOLD)\b)|AMOUNT\s+DUE)\b/i;
 const FOOTER_STOP_RE =
   /^\**\s*(?:TOTAL|CHANGE|TEND|DEBIT\s+TEND|CREDIT\s+TEND|AMOUNT\s+DUE|TOTAL\s+NUMBER\s+OF\s+ITEMS|ITEMS\s+SOLD)\b/i;
 const COUPON_REF_RE = /^(\d{4,10})\s*\/\s*(\d{4,10})\b/;
@@ -95,14 +95,16 @@ function mergeDuplicateItems(items: ReceiptLineDraft[]): ReceiptLineDraft[] {
  */
 export function parsePastedReceiptText(rawText: string, hints: ParseHints = {}): ParsedReceiptDraft {
   const today = getTodayIso();
-  const lines = String(rawText || '')
+  const safeRaw = String(rawText || '').slice(0, 40_000);
+  const lines = safeRaw
     .split(/\r?\n/)
+    .slice(0, 500)
     .map((l) => l.trim().slice(0, MAX_LINE_LEN))
     .filter(Boolean);
 
   let warehouseId: string | null = hints.hintWarehouseId || null;
   let purchaseDate: string | null = hints.hintPurchaseDate || null;
-  const detectedChannel: Channel = /costco\.com|order\s*#|shipping/i.test(rawText) ? 'online' : 'warehouse';
+  const detectedChannel: Channel = /costco\.com|order\s*#|shipping/i.test(safeRaw) ? 'online' : 'warehouse';
   const channel: Channel = hints.hintChannel || detectedChannel;
   let subtotal: number | null = null;
   let tax: number | null = null;

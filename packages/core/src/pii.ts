@@ -54,32 +54,32 @@ const STRICT_PII_MATCHERS: readonly { kw: string; re: RegExp }[] = STRICT_PII_KE
 const CONTEXTUAL_PII_RE =
   /(?:^|\W)(?:OP#|INV#|TERM#|TRAN#|REF#|SEQ#|APP#?)\s*:?\s*[A-Z0-9]{2,}|(?:^|\W)(?:DEBIT|CREDIT)\s+(?:CARD|TEND|PURCHASE|XXXX|\*+)|(?:^|\W)(?:CHIP)\s+(?:READ|CARD|INSERT|TAP)|(?:DATE|TE)\s+OF\s+BIRTH/i;
 
-// Non-backtracking keyword redaction (handles optional "OM "/"EXEC "/"GOLD STAR " prefix and spaced digit groups)
+// Non-backtracking keyword redaction (handles optional "OM "/"EXEC "/"GOLD STAR " prefix and up to 4 spaced digit groups)
 const KEYWORD_VALUE_RE =
-  /(?:^|(?<=\s))(?:(?:OM|WH|GS|EXEC|GOLD\s+STAR)\s+)?(?:MEMBER|MBR|AUTH|APPR|APPROVAL|APP#|AID|TVR|IAD|TSI|ARC|SEQ#|SEQ|REF|ACCT|ACCOUNT|OP#|OPERATOR|CASHIER|TERM|TERMINAL|TRAN|INV#|INVOICE|RESP)(?:[:#]{1,2}\s*|\s+)[^\s]+(?:\s+\d{2,6}(?=\s|$))?/gi;
+  /(?:^|(?<=\s))(?:(?:OM|WH|GS|EXEC|GOLD\s+STAR)\s+)?(?:MEMBER|MBR|AUTH|APPR|APPROVAL|APP#|AID|TVR|IAD|TSI|ARC|SEQ#|SEQ|REF|ACCT|ACCOUNT|OP#|OPERATOR|CASHIER|TERM|TERMINAL|TRAN|INV#|INVOICE|RESP)(?:[:#]{1,2}\s*|\s+)[^\s]+(?:\s+\d{2,6}(?=\s|$)){0,4}/gi;
 
 // Multi-word cashier/operator names ("CASHIER JANE DOE" -> "[REDACTED]")
 const PERSON_LINE_RE =
   /(?:^|(?<=\s))(?:CASHIER|OPERATOR|SHIP TO|BILL TO)(?:[:#]{1,2}\s*|\s+)[A-Za-z][A-Za-z .'-]{1,40}/gi;
 
-// Email addresses
-const EMAIL_TEST_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const EMAIL_GLOBAL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Email addresses (bounded & anchored to prevent O(n^2) backtracking even on untruncated strings)
+const EMAIL_TEST_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/;
+const EMAIL_GLOBAL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/g;
 
-// Phone numbers including parenthesized US formats like (919) 555-1234
-const PHONE_TEST_RE = /(?:\+1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}/;
+// Phone numbers including parenthesized US formats and dot/dash/space separated 10-digit formats
+const PHONE_TEST_RE = /(?:\+1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/;
 const PHONE_GLOBAL_RE = /(?:\+1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/g;
 
-// Masked card tails: XXXX1234, **** 4321, ••••1234, ####1234, **1234, x1234
+// Masked card tails: XXXX1234, **** 4321, ****1234A, **12345, XX 123456, *1234, x 1234, X-1234
 // Excludes real Costco starred product lines like "**KS BATH** 18.73 A"
 const MASKED_CARD_TEST_RE =
-  /(?<![A-Za-z0-9])(?:[X*•#]{3,}|[X*•#]{2}(?=[- ]?\d{4}\b)|x(?=\d{4}\b))[- ]?\d{2,6}\b/i;
+  /(?<![A-Za-z0-9])(?:[X*•#]{3,}|[X*•#]{2}(?=[- ]?\d{4,6}(?![0-9]))|[xX*](?=[- ]?\d{4}(?![0-9])))[- ]?\d{2,7}(?![0-9])/i;
 const MASKED_CARD_GLOBAL_RE =
-  /(?<![A-Za-z0-9])(?:[X*•#]{3,}|[X*•#]{2}(?=[- ]?\d{4}\b)|x(?=\d{4}\b))[- ]?\d{2,6}\b/gi;
+  /(?<![A-Za-z0-9])(?:[X*•#]{3,}|[X*•#]{2}(?=[- ]?\d{4,6}(?![0-9]))|[xX*](?=[- ]?\d{4}(?![0-9])))[- ]?\d{2,7}(?![0-9])/gi;
 
-// Standalone 10-20 digit runs (bounded separators to prevent ReDoS)
-const LONG_DIGIT_RUN_TEST_RE = /(?<![0-9A-Za-z])\d(?:[- ]?\d){9,19}(?![0-9A-Za-z])/;
-const LONG_DIGIT_RUN_GLOBAL_RE = /(?<![0-9A-Za-z])\d(?:[- ]?\d){9,19}(?![0-9A-Za-z])/g;
+// Standalone 10-20 digit runs (bounded separators incl. dots to prevent ReDoS)
+const LONG_DIGIT_RUN_TEST_RE = /(?<![0-9A-Za-z])\d(?:[-. ]?\d){9,19}(?![0-9A-Za-z])/;
+const LONG_DIGIT_RUN_GLOBAL_RE = /(?<![0-9A-Za-z])\d(?:[-. ]?\d){9,19}(?![0-9A-Za-z])/g;
 
 const PREFIXED_ID_TEST_RE = /\b[A-Z]\d{10,16}\b/i;
 const PREFIXED_ID_GLOBAL_RE = /\b[A-Z]\d{10,16}\b/gi;
@@ -108,6 +108,16 @@ export function scrubPiiText(input: string): ScrubResult {
     return '[REDACTED]';
   });
 
+  // Run long digit runs BEFORE keyword redaction so spaced 12-16 digit numbers never leave trailing digits
+  text = text.replace(LONG_DIGIT_RUN_GLOBAL_RE, (match) => {
+    const digitsOnly = match.replace(/\D/g, '');
+    if (digitsOnly.length >= 10 && digitsOnly.length <= 20) {
+      redactedCount += 1;
+      return '[REDACTED]';
+    }
+    return match;
+  });
+
   text = text.replace(PERSON_LINE_RE, () => {
     redactedCount += 1;
     return '[REDACTED]';
@@ -116,15 +126,6 @@ export function scrubPiiText(input: string): ScrubResult {
   text = text.replace(KEYWORD_VALUE_RE, () => {
     redactedCount += 1;
     return '[REDACTED]';
-  });
-
-  text = text.replace(LONG_DIGIT_RUN_GLOBAL_RE, (match) => {
-    const digitsOnly = match.replace(/\D/g, '');
-    if (digitsOnly.length >= 10 && digitsOnly.length <= 20) {
-      redactedCount += 1;
-      return '[REDACTED]';
-    }
-    return match;
   });
 
   text = text.replace(PREFIXED_ID_GLOBAL_RE, () => {

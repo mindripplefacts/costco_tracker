@@ -2,9 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Eraser, RotateCcw, ShieldAlert, Sparkles, Undo2, X } from 'lucide-react';
 import type { ParsedReceiptDraft } from '@core/types';
 import {
-  runOnDeviceReceiptOcr,
+  startOnDeviceReceiptOcr,
   type AutoRedactResult,
   type NormalizedRect,
+  type OcrJobHandle,
   type RedactionOverlay,
 } from '../lib/receiptOcr';
 
@@ -59,7 +60,7 @@ function applyCropHandle(start: NormalizedRect, handle: HandleId, dx: number, dy
 }
 
 /**
- * Crop-first Receipt Editor with lazy on-device OCR auto-redaction:
+ * Crop-first Receipt Editor with self-hosted on-device OCR auto-redaction:
  * - Always-on 8-handle crop frame (no mode toggle needed; >=44x44px hit targets)
  * - Auto-places Member #, DOB/ID, Phone #, and a full-width "Below TOTAL" curtain
  * - Dragging inside the crop frame draws extra manual blackout boxes anytime
@@ -78,13 +79,15 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
-  const cancelledOcrRef = useRef(false);
+  const ocrJobRef = useRef<OcrJobHandle | null>(null);
+  const manualSeqRef = useRef(0);
 
   const [imgUrl, setImgUrl] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [ocrState, setOcrState] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
   const [ocrPct, setOcrPct] = useState(0);
   const [ocrResult, setOcrResult] = useState<AutoRedactResult | null>(null);
+  const [removedAutoCount, setRemovedAutoCount] = useState(0);
 
   const [crop, setCrop] = useState<NormalizedRect>(DEFAULT_CROP);
   const [overlays, setOverlays] = useState<RedactionOverlay[]>([FALLBACK_CURTAIN_OVERLAY]);
@@ -95,9 +98,9 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
   useEffect(() => {
     const url = URL.createObjectURL(file);
     setImgUrl(url);
-    cancelledOcrRef.current = false;
     return () => {
-      cancelledOcrRef.current = true;
+      ocrJobRef.current?.abort();
+      ocrJobRef.current = null;
       URL.revokeObjectURL(url);
     };
   }, [file]);
@@ -108,20 +111,27 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
     setLoaded(true);
     setError(null);
 
-    // Automatically run lazy on-device OCR for auto-redaction + free local preview
+    // Automatically run self-hosted on-device OCR for auto-redaction + free local preview
     setOcrState('running');
     setOcrPct(0);
+    ocrJobRef.current?.abort();
+    const job = startOnDeviceReceiptOcr(img, (pct) => {
+      setOcrPct(pct);
+    });
+    ocrJobRef.current = job;
     try {
-      const res = await runOnDeviceReceiptOcr(img, (pct) => {
-        if (!cancelledOcrRef.current) setOcrPct(pct);
-      });
-      if (cancelledOcrRef.current) return;
+      const res = await job.promise;
+      if (ocrJobRef.current !== job) return;
+      ocrJobRef.current = null;
       setOcrResult(res);
       setOverlays(res.overlays);
+      setRemovedAutoCount(0);
       setCrop(res.suggestedCrop);
       setOcrState('done');
-    } catch {
-      if (cancelledOcrRef.current) return;
+    } catch (err) {
+      if (ocrJobRef.current !== job) return;
+      ocrJobRef.current = null;
+      if (err instanceof Error && err.message === 'OCR_ABORTED') return;
       setOcrState('error');
     }
   };
@@ -185,9 +195,10 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
       const w = Math.abs(drag.curPt.x - drag.startPt.x);
       const h = Math.abs(drag.curPt.y - drag.startPt.y);
       if (w >= MIN_MASK_NORM && h >= MIN_MASK_NORM) {
+        manualSeqRef.current += 1;
         setOverlays((prev) => [
           ...prev,
-          { id: `manual_${Date.now()}`, kind: 'manual', label: 'Blackout', rect: { x, y, w, h } },
+          { id: `manual_${manualSeqRef.current}`, kind: 'manual', label: 'Blackout', rect: { x, y, w, h } },
         ]);
       }
     }
@@ -201,7 +212,13 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
   };
 
   const removeOverlay = (id: string) => {
-    setOverlays((prev) => prev.filter((o) => o.id !== id));
+    setOverlays((prev) => {
+      const target = prev.find((o) => o.id === id);
+      if (target && target.kind !== 'manual') {
+        setRemovedAutoCount((c) => c + 1);
+      }
+      return prev.filter((o) => o.id !== id);
+    });
   };
 
   const undoManual = () => {
@@ -213,6 +230,7 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
   const resetAll = () => {
     if (ocrResult) {
       setOverlays(ocrResult.overlays);
+      setRemovedAutoCount(0);
       setCrop(ocrResult.suggestedCrop);
     } else {
       setOverlays([FALLBACK_CURTAIN_OVERLAY]);
@@ -222,9 +240,17 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
   };
 
   const manualCount = overlays.filter((o) => o.kind === 'manual').length;
-  const hasCurtain = overlays.some((o) => o.kind === 'auto_total_curtain');
+  const activeCurtain = overlays.find((o) => o.kind === 'auto_total_curtain');
+  const autoCurtain = ocrResult?.overlays.find((o) => o.kind === 'auto_total_curtain');
+  const curtainLowered =
+    Boolean(activeCurtain && autoCurtain && activeCurtain.rect.y > autoCurtain.rect.y + 0.015);
   const needsConfirmCheckbox =
-    !ocrResult?.totalFound || !hasCurtain || overlays.length === 0;
+    !ocrResult?.totalFound ||
+    !ocrResult?.memberFound ||
+    !activeCurtain ||
+    removedAutoCount > 0 ||
+    curtainLowered ||
+    overlays.length === 0;
 
   const exportRedactedJpeg = () => {
     if (busy) return;
@@ -258,15 +284,15 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
     ctx.fillRect(0, 0, ow, oh);
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, ow, oh);
 
-    // Solid opaque blackout pixels permanently overwrite redacted regions
+    // Exact outward-rounded opaque blackout edges prevent 1px rounding leaks
     ctx.fillStyle = '#000000';
     for (const ov of overlays) {
       const m = ov.rect;
       const mx = Math.floor(((m.x * img.naturalWidth - sx) / sw) * ow);
       const my = Math.floor(((m.y * img.naturalHeight - sy) / sh) * oh);
-      const mw = Math.ceil(((m.w * img.naturalWidth) / sw) * ow);
-      const mh = Math.ceil(((m.h * img.naturalHeight) / sh) * oh);
-      ctx.fillRect(mx, my, mw, mh);
+      const mr = Math.ceil((((m.x + m.w) * img.naturalWidth - sx) / sw) * ow);
+      const mb = Math.ceil((((m.y + m.h) * img.naturalHeight - sy) / sh) * oh);
+      ctx.fillRect(mx, my, Math.max(0, mr - mx), Math.max(0, mb - my));
     }
 
     const dataUrl = out.toDataURL('image/jpeg', 0.85);
@@ -317,7 +343,8 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
           <button
             type="button"
             onClick={() => {
-              cancelledOcrRef.current = true;
+              ocrJobRef.current?.abort();
+              ocrJobRef.current = null;
               setOcrState('done');
             }}
             className="min-h-[44px] px-3 rounded-lg border border-sky-300 bg-white font-semibold shrink-0"
@@ -330,7 +357,9 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
           <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 mt-0.5" />
           <div className="space-y-0.5">
             <p className="font-semibold text-sm">
-              Auto-hidden: {ocrResult.memberFound ? 'Member # + ' : ''}everything below TOTAL
+              {ocrResult.memberFound
+                ? 'Auto-hidden: Member # + below TOTAL'
+                : 'Auto-hidden: below TOTAL (check Member # above)'}
             </p>
             <p>
               Drag the green corners to crop, drag the bottom bar to adjust, or drag inside to black out anything else.
@@ -596,7 +625,7 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
         </div>
 
         <p className="text-[11px] text-slate-500 text-center">
-          On-device reading stays 100% private. Optional AI scan sends only the cropped &amp; blacked-out image to {processorName}. {trainingNotice}
+          On-device reading keeps your photo in your browser (uses self-hosted scanning files cached locally — no third-party CDNs). Optional AI scan sends only the cropped &amp; blacked-out image to {processorName}. {trainingNotice}
         </p>
       </div>
     </div>

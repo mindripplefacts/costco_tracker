@@ -21,6 +21,7 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
 const EMAIL_FOR_LINK_KEY = 'costco_tracker_email_link_pending';
+const EMAIL_LINK_TTL_MS = 60 * 60 * 1000; // 60 minutes
 
 export function normalizeLocalhostUrl(): string {
   const standaloneUrl = new URL(window.location.href);
@@ -38,11 +39,30 @@ export function isEmbeddedPreview(): boolean {
   }
 }
 
+export function clearSavedEmailForLink(): void {
+  try {
+    window.localStorage.removeItem(EMAIL_FOR_LINK_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function stripAuthCallbackParams(): void {
+  try {
+    if (window.location.search || window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname || '/');
+    }
+  } catch {
+    // Ignore
+  }
+}
+
 export async function signInWithGoogle(): Promise<User> {
   if (window.location.hostname === '127.0.0.1') {
     window.location.replace(normalizeLocalhostUrl());
     throw new Error('Redirecting to localhost for sign-in...');
   }
+  clearSavedEmailForLink();
   const provider = new GoogleAuthProvider();
   const cred = await signInWithPopup(auth, provider);
   return cred.user;
@@ -56,7 +76,10 @@ export async function sendEmailSignInLink(rawEmail: string): Promise<void> {
     handleCodeInApp: true,
   });
   try {
-    window.localStorage.setItem(EMAIL_FOR_LINK_KEY, email);
+    window.localStorage.setItem(
+      EMAIL_FOR_LINK_KEY,
+      JSON.stringify({ email, savedAt: Date.now() })
+    );
   } catch {
     // Safe fallback if storage is blocked
   }
@@ -72,30 +95,38 @@ export function isEmailSignInCallback(): boolean {
 
 export function getSavedEmailForLink(): string {
   try {
-    return window.localStorage.getItem(EMAIL_FOR_LINK_KEY) || '';
+    const raw = window.localStorage.getItem(EMAIL_FOR_LINK_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { email?: string; savedAt?: number };
+    if (!parsed || typeof parsed.email !== 'string' || typeof parsed.savedAt !== 'number') {
+      clearSavedEmailForLink();
+      return '';
+    }
+    const ageMs = Date.now() - parsed.savedAt;
+    if (ageMs > EMAIL_LINK_TTL_MS || ageMs < -60_000) {
+      clearSavedEmailForLink();
+      return '';
+    }
+    return parsed.email;
   } catch {
+    clearSavedEmailForLink();
     return '';
   }
 }
 
-export async function completeEmailSignInLink(email: string): Promise<User> {
-  const cred = await signInWithEmailLink(auth, email.trim(), window.location.href);
+export async function completeEmailSignInLink(email: string, urlOverride?: string): Promise<User> {
   try {
-    window.localStorage.removeItem(EMAIL_FOR_LINK_KEY);
-  } catch {
-    // Ignore
+    const cred = await signInWithEmailLink(auth, email.trim(), urlOverride || window.location.href);
+    return cred.user;
+  } finally {
+    // Always clear pending email + strip oobCode from URL bar/history even on expired/failed link
+    clearSavedEmailForLink();
+    stripAuthCallbackParams();
   }
-  // Remove Firebase oobCode parameters from URL bar cleanly
-  window.history.replaceState(null, '', '/');
-  return cred.user;
 }
 
 export async function signOutUser(): Promise<void> {
-  try {
-    window.localStorage.removeItem(EMAIL_FOR_LINK_KEY);
-  } catch {
-    // Ignore
-  }
+  clearSavedEmailForLink();
   await signOut(auth);
 }
 

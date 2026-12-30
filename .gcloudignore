@@ -25,4 +25,5 @@ node_modules/.cache/
 /firestore.indexes.json
 /firebase-blueprint.json
 /.firebaserc
+/public/
 /spike_report.json

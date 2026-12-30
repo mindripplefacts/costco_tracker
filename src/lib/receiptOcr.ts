@@ -28,7 +28,9 @@ export interface AutoRedactResult {
 }
 
 const MAX_OCR_WIDTH = 1400;
-const TOTAL_RE = /^\**\s*(?:TOTAL|AMOUNT\s+DUE)\b/i;
+const MAX_OCR_HEIGHT = 4096;
+const TOTAL_RE = /^\**\s*(?:TOTAL(?!\s+(?:NUMBER\s+OF|ITEMS\s+SOLD)\b)|AMOUNT\s+DUE)\b/i;
+const PAYMENT_MARKER_RE = /\b(?:VISA|MASTERCARD|AMEX|DISCOVER|DEBIT\s+TEND|CREDIT\s+TEND|AID:|APPROVAL|APPR|SEQ#|APP#)\b/i;
 const MEMBER_RE = /\b(?:OM|WH|GS|EXEC|GOLD\s+STAR)?\s*(?:MEMBER|MBR)\b/i;
 const DOB_RE = /\b(?:DOB|DATE\s+OF\s+BIRTH|TE\s+OF\s+BIRTH|KEYED)\b/i;
 const PHONE_RE = /(?:\+1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/;
@@ -39,7 +41,12 @@ function clamp01(v: number): number {
 }
 
 function makeOcrCanvas(img: HTMLImageElement): { canvas: HTMLCanvasElement; width: number; height: number } | null {
-  const scale = Math.min(1, MAX_OCR_WIDTH / Math.max(1, img.naturalWidth));
+  // Cap both width and height so extreme aspect-ratio images cannot OOM mobile Safari
+  const scale = Math.min(
+    1,
+    MAX_OCR_WIDTH / Math.max(1, img.naturalWidth),
+    MAX_OCR_HEIGHT / Math.max(1, img.naturalHeight)
+  );
   const width = Math.max(1, Math.round(img.naturalWidth * scale));
   const height = Math.max(1, Math.round(img.naturalHeight * scale));
   const canvas = document.createElement('canvas');
@@ -95,6 +102,7 @@ export function buildAutoRedactionFromLines(
 ): AutoRedactResult {
   const overlays: RedactionOverlay[] = [];
   let totalBottomY: number | null = null;
+  let firstPaymentTopY: number | null = null;
   let memberFound = false;
   let headerTopY: number | null = null;
   let minX = 1;
@@ -135,7 +143,11 @@ export function buildAutoRedactionFromLines(
       headerTopY = clamp01(bbox.y0 / imgH - 0.02);
     }
 
-    // Track TOTAL first — everything below TOTAL will be covered by one full-width curtain
+    if (firstPaymentTopY === null && PAYMENT_MARKER_RE.test(text)) {
+      firstPaymentTopY = clamp01(bbox.y0 / imgH - 0.01);
+    }
+
+    // Track real TOTAL line (never "TOTAL NUMBER OF ITEMS SOLD")
     if (totalBottomY === null && TOTAL_RE.test(text)) {
       totalBottomY = clamp01(bbox.y1 / imgH + 0.008);
       continue;
@@ -167,7 +179,7 @@ export function buildAutoRedactionFromLines(
       continue;
     }
 
-    if (PHONE_RE.test(text) || (isLikelyPiiLine(text) && !/\bTOTAL\b/i.test(text))) {
+    if (PHONE_RE.test(text) || (isLikelyPiiLine(text) && !TOTAL_RE.test(text))) {
       overlays.push({
         id: nextId('pii'),
         kind: 'auto_phone',
@@ -177,13 +189,22 @@ export function buildAutoRedactionFromLines(
     }
   }
 
+  // If a payment marker appeared ABOVE the detected TOTAL, TOTAL OCR likely misfired -> clamp safely above payment & warn
+  const paymentBeforeTotal =
+    totalBottomY !== null && firstPaymentTopY !== null && firstPaymentTopY < totalBottomY;
+  const totalFound = totalBottomY !== null && !paymentBeforeTotal;
+  const curtainY = paymentBeforeTotal
+    ? firstPaymentTopY!
+    : totalFound
+      ? totalBottomY!
+      : firstPaymentTopY !== null
+        ? Math.min(0.8, firstPaymentTopY)
+        : 0.8;
+
   const cropX = maxX > minX + 0.2 ? clamp01(minX - 0.04) : 0.02;
   const cropRight = maxX > minX + 0.2 ? clamp01(maxX + 0.04) : 0.98;
   const cropTop = headerTopY !== null ? headerTopY : 0.04;
-  const totalFound = totalBottomY !== null;
 
-  // Always place a draggable bottom curtain: exact below TOTAL when found, or safe ~80% fallback
-  const curtainY = totalFound ? totalBottomY! : 0.8;
   overlays.push({
     id: nextId('total_curtain'),
     kind: 'auto_total_curtain',
@@ -215,46 +236,85 @@ export function buildAutoRedactionFromLines(
   };
 }
 
+export interface OcrJobHandle {
+  promise: Promise<AutoRedactResult>;
+  abort: () => void;
+}
+
 /**
- * Lazy-loads tesseract.js WASM ONLY when a photo is selected, runs OCR locally in memory,
- * and immediately terminates the worker + zeroes canvas memory (safe for iOS Safari).
+ * Lazy-loads self-hosted tesseract.js WASM from same-origin /ocr/ (zero external CDN requests),
+ * supports immediate abort/worker termination on Skip or unmount, and zeroes canvas memory.
  */
-export async function runOnDeviceReceiptOcr(
+export function startOnDeviceReceiptOcr(
   img: HTMLImageElement,
   onProgress?: (pct: number) => void
-): Promise<AutoRedactResult> {
-  const prep = makeOcrCanvas(img);
-  if (!prep) {
-    throw new Error('CANVAS_UNAVAILABLE');
-  }
+): OcrJobHandle {
   interface OcrWorker {
     recognize: (c: HTMLCanvasElement) => Promise<{ data: { text?: string; lines?: OcrLineLike[] } }>;
     terminate: () => Promise<unknown>;
   }
-  const { canvas, width, height } = prep;
+
+  let aborted = false;
   let activeWorker: OcrWorker | null = null;
+  let canvasRef: HTMLCanvasElement | null = null;
 
-  try {
-    const tesseract = await import('tesseract.js');
-    const created = (await tesseract.createWorker('eng', 1, {
-      logger: (msg: { status?: string; progress?: number }) => {
-        if (onProgress && msg.status === 'recognizing text' && typeof msg.progress === 'number') {
-          onProgress(Math.round(msg.progress * 100));
-        }
-      },
-    })) as unknown as OcrWorker;
-    activeWorker = created;
-
-    const { data } = await created.recognize(canvas);
-    const rawText = String(data?.text || '');
-    const lines = Array.isArray(data?.lines) ? data.lines : [];
-    return buildAutoRedactionFromLines(lines, width, height, rawText);
-  } finally {
-    const toClose = activeWorker;
-    if (toClose) {
-      await toClose.terminate().catch(() => null);
+  const cleanup = () => {
+    if (activeWorker) {
+      const w = activeWorker;
+      activeWorker = null;
+      w.terminate().catch(() => null);
     }
-    canvas.width = 0;
-    canvas.height = 0;
-  }
+    if (canvasRef) {
+      canvasRef.width = 0;
+      canvasRef.height = 0;
+      canvasRef = null;
+    }
+  };
+
+  const promise = (async (): Promise<AutoRedactResult> => {
+    const prep = makeOcrCanvas(img);
+    if (!prep) {
+      throw new Error('CANVAS_UNAVAILABLE');
+    }
+    canvasRef = prep.canvas;
+    const { canvas, width, height } = prep;
+
+    try {
+      const tesseract = await import('tesseract.js');
+      if (aborted) throw new Error('OCR_ABORTED');
+      const created = (await tesseract.createWorker('eng', 1, {
+        workerPath: '/ocr/worker.min.js',
+        corePath: '/ocr',
+        langPath: '/ocr',
+        workerBlobURL: false,
+        logger: (msg: { status?: string; progress?: number }) => {
+          if (!aborted && onProgress && msg.status === 'recognizing text' && typeof msg.progress === 'number') {
+            onProgress(Math.round(msg.progress * 100));
+          }
+        },
+      })) as unknown as OcrWorker;
+
+      if (aborted) {
+        await created.terminate().catch(() => null);
+        throw new Error('OCR_ABORTED');
+      }
+      activeWorker = created;
+
+      const { data } = await created.recognize(canvas);
+      if (aborted) throw new Error('OCR_ABORTED');
+      const rawText = String(data?.text || '');
+      const lines = Array.isArray(data?.lines) ? data.lines : [];
+      return buildAutoRedactionFromLines(lines, width, height, rawText);
+    } finally {
+      cleanup();
+    }
+  })();
+
+  return {
+    promise,
+    abort: () => {
+      aborted = true;
+      cleanup();
+    },
+  };
 }

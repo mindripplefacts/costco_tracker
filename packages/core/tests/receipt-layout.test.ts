@@ -107,4 +107,33 @@ describe('Real Costco receipt layout fixes (sanitized sample)', () => {
     const curtain = res.overlays.find((o) => o.kind === 'auto_total_curtain')!;
     expect(curtain.rect.y).toBe(0.8);
   });
+
+  test('Gate 2 regression: TOTAL NUMBER OF ITEMS SOLD never triggers totalFound above payment lines', () => {
+    const lines = [
+      { text: '6262016 KS BATH 18.73 A', confidence: 90, bbox: { x0: 100, y0: 200, x1: 700, y1: 240 } },
+      { text: 'T0TAL 18.73', confidence: 40, bbox: { x0: 100, y0: 400, x1: 700, y1: 440 } }, // garbled TOTAL
+      { text: 'VISA ****1234', confidence: 90, bbox: { x0: 100, y0: 500, x1: 500, y1: 540 } },
+      { text: 'TOTAL NUMBER OF ITEMS SOLD = 1', confidence: 92, bbox: { x0: 100, y0: 700, x1: 700, y1: 740 } },
+    ];
+    const res = buildAutoRedactionFromLines(lines, 800, 1000, lines.map((l) => l.text).join('\n'));
+    expect(res.totalFound).toBe(false);
+    const curtain = res.overlays.find((o) => o.kind === 'auto_total_curtain')!;
+    expect(curtain.rect.y).toBeLessThanOrEqual(0.5); // clamped safely above VISA line!
+  });
+
+  test('Gate 2/5 regression: spaced Member #, masked card edges, dot phone, and linear-time email regex', () => {
+    expect(scrubPiiText('MEMBER 111 812 345 678').text).not.toMatch(/\d{3}/);
+    expect(scrubPiiText('MEMBER 1118 1234 5678').text).not.toMatch(/\d{4}/);
+    expect(isLikelyPiiLine('**12345')).toBe(true);
+    expect(isLikelyPiiLine('XX 123456')).toBe(true);
+    expect(isLikelyPiiLine('x 1234')).toBe(true);
+    expect(isLikelyPiiLine('X-1234')).toBe(true);
+    expect(isLikelyPiiLine('****1234A')).toBe(true);
+    expect(isLikelyPiiLine('919.555.1234')).toBe(true);
+    expect(isLikelyPiiLine('**KS BATH** 18.73 A')).toBe(false);
+
+    const t0 = performance.now();
+    isLikelyPiiLine('x'.repeat(240) + '@');
+    expect(performance.now() - t0).toBeLessThan(20);
+  });
 });

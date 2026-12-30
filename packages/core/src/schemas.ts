@@ -212,7 +212,7 @@ export function sanitizeParsedDraft(
         scrubbedFields += 1;
         warnings.push('Skipped a line with an 11+ digit number (possible membership/card number).');
       } else if (cleanName) {
-        warnings.push(`Skipped line "${cleanName}" (missing valid 4–10 digit item number)`);
+        warnings.push('Skipped a line missing a valid 4–10 digit item number.');
       }
       continue;
     }

@@ -36,11 +36,20 @@ export function loadPendingDraft(): StoredDraftEnvelope | null {
     const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredDraftEnvelope>;
-    if (!parsed || typeof parsed.savedAt !== 'number' || !parsed.draft || !parsed.idempotencyKey) {
+    if (!parsed || typeof parsed.savedAt !== 'number' || !parsed.draft || typeof parsed.idempotencyKey !== 'string') {
       clearPendingDraft();
       return null;
     }
-    if (Date.now() - parsed.savedAt > DRAFT_TTL_MS) {
+    const ageMs = Date.now() - parsed.savedAt;
+    if (ageMs > DRAFT_TTL_MS || ageMs < -60_000) {
+      clearPendingDraft();
+      return null;
+    }
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(parsed.idempotencyKey)) {
+      clearPendingDraft();
+      return null;
+    }
+    if (!Array.isArray((parsed.draft as Partial<ParsedReceiptDraft>).items)) {
       clearPendingDraft();
       return null;
     }
@@ -58,7 +67,7 @@ export function loadPendingDraft(): StoredDraftEnvelope | null {
     return {
       draft: sanitizeParsedDraft(parsed.draft, extractor, getTodayIso()),
       inputMode: mode,
-      idempotencyKey: String(parsed.idempotencyKey).slice(0, 80),
+      idempotencyKey: parsed.idempotencyKey,
       savedAt: parsed.savedAt,
     };
   } catch {

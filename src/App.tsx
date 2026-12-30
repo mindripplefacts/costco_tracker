@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -107,6 +107,7 @@ export const App: React.FC = () => {
   const [signInTitle, setSignInTitle] = useState<string>('Save & track prices');
   const [emailConfirmNeeded, setEmailConfirmNeeded] = useState(false);
   const [emailConfirmValue, setEmailConfirmValue] = useState('');
+  const emailCallbackHandledRef = useRef(false);
 
   const openLegalDoc = (doc: LegalDoc) => {
     setLegalDoc(doc);
@@ -142,8 +143,9 @@ export const App: React.FC = () => {
       .then(setHealth)
       .catch(() => null);
 
-    // Complete passwordless email-link sign-in if returning from inbox
-    if (isEmailSignInCallback()) {
+    // Complete passwordless email-link sign-in if returning from inbox (once only; StrictMode safe)
+    if (isEmailSignInCallback() && !emailCallbackHandledRef.current) {
+      emailCallbackHandledRef.current = true;
       const savedEmail = getSavedEmailForLink();
       if (savedEmail) {
         completeEmailSignInLink(savedEmail)
@@ -292,6 +294,7 @@ export const App: React.FC = () => {
       setErrorMsg('Photo is larger than 20 MB. Try taking a standard-resolution photo.');
       return;
     }
+    clearPendingDraft();
     setSelectedFile(f);
     setInputMode('camera');
     setAddStep('crop');
@@ -300,10 +303,10 @@ export const App: React.FC = () => {
   const openDraftReview = (nextDraft: ParsedReceiptDraft, nextMode?: InputMode) => {
     const mode = nextMode || inputMode;
     const key = generateIdempotencyKey();
+    setInputMode(mode);
     setDraft(nextDraft);
     setDraftKey((k) => k + 1);
     setIdempotencyKey(key);
-    savePendingDraft(nextDraft, mode, key);
     setAddStep('review');
   };
 
@@ -414,9 +417,9 @@ export const App: React.FC = () => {
     const key = idempotencyKey || generateIdempotencyKey();
     setDraft(updatedDraft);
     setIdempotencyKey(key);
-    savePendingDraft(updatedDraft, inputMode, key);
 
     if (!auth.currentUser) {
+      savePendingDraft(updatedDraft, inputMode, key);
       openSignInModal('Sign in to track these prices');
       return;
     }
@@ -566,6 +569,12 @@ export const App: React.FC = () => {
     setErrorMsg(null);
     try {
       await deleteMyAccount();
+      clearPendingDraft();
+      setDraft(null);
+      setPastedText('');
+      setSelectedFile(null);
+      setIdempotencyKey('');
+      setAddStep('choose');
       await signOutUser();
       setStatusMsg('Your account and all saved data have been permanently deleted.');
       setView('add');
@@ -718,7 +727,7 @@ export const App: React.FC = () => {
                 <div>
                   <h2 className="text-base font-bold text-slate-900">Add a Costco receipt</h2>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Photos are cropped &amp; blacked out manually on your device before scanning, processed in memory, and never stored. Paste/Type mode sends zero images.
+                    Photos are scanned &amp; auto-redacted on your device (crop stays adjustable) and never stored. Paste/Type mode sends zero images.
                   </p>
                 </div>
               </div>
@@ -869,7 +878,12 @@ export const App: React.FC = () => {
             key={draftKey}
             draft={draft}
             saving={busy}
-            onBack={() => setAddStep('choose')}
+            onBack={() => {
+              clearPendingDraft();
+              setDraft(null);
+              setIdempotencyKey('');
+              setAddStep('choose');
+            }}
             onSave={handleSaveReceipt}
           />
         )}
@@ -907,9 +921,15 @@ export const App: React.FC = () => {
             onToggleEmailAlerts={handleToggleEmailAlerts}
             onSaveDefaults={handleSaveDefaults}
             onExportData={handleExportData}
-            onSignOut={() => {
+            onSignOut={async () => {
               clearPendingDraft();
-              signOutUser().then(() => setView('add'));
+              setDraft(null);
+              setPastedText('');
+              setSelectedFile(null);
+              setIdempotencyKey('');
+              setAddStep('choose');
+              await signOutUser();
+              setView('add');
             }}
             onDeleteAccount={handleDeleteAccount}
           />

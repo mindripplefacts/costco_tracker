@@ -12,6 +12,17 @@ interface SignInModalProps {
 }
 
 const COOLDOWN_SECONDS = 60;
+const COOLDOWN_KEY = 'costco_tracker_email_cooldown_until';
+
+function readCooldownRemaining(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(COOLDOWN_KEY) || '0');
+    if (!Number.isFinite(raw)) return 0;
+    return Math.max(0, Math.ceil((raw - Date.now()) / 1000));
+  } catch {
+    return 0;
+  }
+}
 
 export const SignInModal: React.FC<SignInModalProps> = ({
   title = 'Save & track prices',
@@ -25,7 +36,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
   const [email, setEmail] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const [sentTo, setSentTo] = useState<string | null>(null);
-  const [cooldown, setCooldown] = useState(0);
+  const [cooldown, setCooldown] = useState(() => readCooldownRemaining());
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
@@ -46,7 +57,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     e.preventDefault();
     if (cooldown > 0 || sending) return;
     const trimmed = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    if (trimmed.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
       setLocalError('Enter a valid email address.');
       return;
     }
@@ -54,9 +65,14 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     setSending(true);
     const ok = await onSendEmailLink(trimmed);
     setSending(false);
+    try {
+      window.localStorage.setItem(COOLDOWN_KEY, String(Date.now() + COOLDOWN_SECONDS * 1000));
+    } catch {
+      // Ignore
+    }
+    setCooldown(COOLDOWN_SECONDS);
     if (ok) {
       setSentTo(trimmed);
-      setCooldown(COOLDOWN_SECONDS);
     }
   };
 
@@ -84,8 +100,9 @@ export const SignInModal: React.FC<SignInModalProps> = ({
           <button
             type="button"
             aria-label="Close"
+            disabled={busy || sending}
             onClick={onClose}
-            className="w-[44px] h-[44px] -m-2 flex items-center justify-center text-slate-500 shrink-0"
+            className="w-[44px] h-[44px] -m-2 flex items-center justify-center text-slate-500 shrink-0 disabled:opacity-40"
           >
             <X className="w-5 h-5" />
           </button>
@@ -135,6 +152,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
             <input
               id="signin-email"
               type="email"
+              maxLength={254}
               autoComplete="email"
               inputMode="email"
               placeholder="you@example.com"
@@ -148,7 +166,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
               className="w-full min-h-[48px] rounded-xl border border-emerald-600 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <Mail className="w-4 h-4" />
-              {sending ? 'Sending link…' : 'Email me a sign-in link'}
+              {sending ? 'Sending link…' : cooldown > 0 ? `Wait ${cooldown}s` : 'Email me a sign-in link'}
             </button>
             <p className="text-[11px] text-slate-500">
               Signing in only saves your items — price-drop email alerts stay optional in Account settings.

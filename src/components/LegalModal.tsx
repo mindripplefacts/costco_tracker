@@ -35,11 +35,12 @@ export const LegalModal: React.FC<LegalModalProps> = ({ doc, processorName, onCl
         </div>
         {doc === 'privacy' ? (
           <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
-            <p><strong>What we store:</strong> Your Google Sign-In user ID, verified email, alert preference, and sanitized receipt line items (warehouse #, purchase date, item #, name, quantity, price paid, discount, tax flag).</p>
-            <p><strong>Receipt photos:</strong> Photos are cropped/masked locally on your device, transmitted over HTTPS in memory only, and never written to disk, storage, or logs. We recommend covering or cropping out membership numbers, barcodes, card digits, and cashier names.</p>
-            <p><strong>Third-party processors:</strong> Hosting and authentication run on Google Cloud / Firebase. Optional photo scanning sends only the cropped image to the active AI processor disclosed on the scan screen ({processorName || 'configured AI provider'}). Opt-in email alerts are delivered via Resend with one-click unsubscribe links.</p>
+            <p><strong>What we store:</strong> Your sign-in user ID (Google Sign-In or passwordless email link), verified email address, alert preference, and sanitized receipt line items (warehouse #, purchase date, item #, name, quantity, price paid, discount, tax flag).</p>
+            <p><strong>Receipt photos &amp; on-device scanning:</strong> When you pick a photo, text scanning and auto-redaction run locally in your browser using self-hosted files (cached locally by your browser; no receipt image is sent to third-party CDNs). If you choose the optional AI photo scan, only the cropped and blacked-out image is transmitted over HTTPS in memory and never stored by us.</p>
+            <p><strong>Temporary browser storage:</strong> If you preview a receipt before signing in, only the sanitized draft (never raw photos or pasted text) is temporarily stored in your browser for up to 60 minutes so it survives a sign-in redirect. If you request an email sign-in link, your email is temporarily held in browser storage for up to 60 minutes and cleared after completing or cancelling sign-in.</p>
+            <p><strong>Third-party processors:</strong> Hosting and authentication run on Google Cloud / Firebase. Optional AI photo scanning sends only the redacted image to the active processor shown on the scan screen ({processorName || 'configured AI provider'}). Opt-in email alerts are delivered via Resend with one-click unsubscribe links.</p>
             <p><strong>Operational logs:</strong> Standard hosting infrastructure logs request metadata (IP address, timestamp, user-agent) temporarily for security and reliability.</p>
-            <p><strong>Your rights:</strong> Export your data or permanently delete your account and all saved records anytime under <strong>Account</strong>.</p>
+            <p><strong>Your rights:</strong> Export your data or permanently delete your account and all saved records anytime under <strong>Account</strong>. Private beta feedback/deletion requests can also be sent via the project repository owner.</p>
           </div>
         ) : (
           <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
