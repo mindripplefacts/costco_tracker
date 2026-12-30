@@ -1,6 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import { isLikelyPiiLine, scrubPiiText, parsePastedReceiptText } from '../dist/index.js';
-import { buildAutoRedactionFromLines } from '../../../src/lib/receiptOcr.js';
+import {
+  isFuzzyMemberLine,
+  isLikelyPiiLine,
+  parseOcrReceiptText,
+  parsePastedReceiptText,
+  scrubPiiText,
+} from '../dist/index.js';
+import {
+  buildAutoRedactionFromLines,
+  extractOcrLines,
+  mapOcrBboxToOriginal,
+} from '../../../src/lib/receiptOcr.js';
 
 describe('Real Costco receipt layout fixes (sanitized sample)', () => {
   test('extracts #380 header, ignores DOB/KEYED date, scrubs OM Member/AID/App#, merges duplicates, handles **** TOTAL and local liquor taxes', () => {
@@ -135,5 +145,100 @@ describe('Real Costco receipt layout fixes (sanitized sample)', () => {
     const t0 = performance.now();
     isLikelyPiiLine('x'.repeat(240) + '@');
     expect(performance.now() - t0).toBeLessThan(20);
+  });
+
+  test('v0.4.2: isFuzzyMemberLine catches OCR-garbled member headers and 111/112 digit runs without false positives', () => {
+    expect(isFuzzyMemberLine('04 Member 111000000001')).toBe(true);
+    expect(isFuzzyMemberLine('Mernber 111000000001')).toBe(true);
+    expect(isFuzzyMemberLine('rnember 111000000001')).toBe(true);
+    expect(isFuzzyMemberLine('mbr 112000000001')).toBe(true);
+    expect(isFuzzyMemberLine('ber 1110000000')).toBe(true);
+    expect(isFuzzyMemberLine('111 917 912 380')).toBe(true);
+    expect(isFuzzyMemberLine('6262016 KS BATH 18.73 A')).toBe(false);
+    expect(isFuzzyMemberLine('1239144 KS MALBEC 6.99 A')).toBe(false);
+    expect(isFuzzyMemberLine('SUBTOTAL 53.23')).toBe(false);
+  });
+
+  test('v0.4.2: parseOcrReceiptText repairs tilted thermal OCR artifacts and discount flags', () => {
+    const noisy = [
+      '» 4 E 1072687 PURE VANILLA ~~ 11.93 E',
+      'TE 1462714 KSJORG A2 FR 12.45 E',
+      '“TE 905061 KS BRCON / 14.95 E',
+      '1562701 MF QN SHEETS 15.99 £',
+      '0000278608 /1562701 3.00-R',
+      '| **** TOTA1 52.32',
+    ].join('\n');
+
+    const draft = parseOcrReceiptText(noisy);
+    expect(draft.items.length).toBe(4);
+    expect(draft.items.map((i) => i.itemNumber)).toEqual(['1072687', '1462714', '905061', '1562701']);
+    expect(draft.items.find((i) => i.itemNumber === '1562701')?.instantSavingsPerUnit).toBe(3.0);
+    expect(draft.items.find((i) => i.itemNumber === '1562701')?.taxable).toBe(false);
+  });
+
+  test('v0.4.2: geometric Member # auto-guard masks the line right above item #1 when fuzzy Member OCR misses', () => {
+    const lines = [
+      { text: '04 ??? ## ##', confidence: 22, bbox: { x0: 100, y0: 250, x1: 620, y1: 285 } },
+      { text: '6262016 KS BATH 18.73 A', confidence: 85, bbox: { x0: 100, y0: 310, x1: 720, y1: 350 } },
+      { text: 'TOTAL 18.73', confidence: 70, bbox: { x0: 100, y0: 680, x1: 640, y1: 720 } },
+    ];
+    const res = buildAutoRedactionFromLines(lines, 800, 1000, lines.map((l) => l.text).join('\n'));
+    expect(res.memberFound).toBe(true);
+    expect(res.totalFound).toBe(true);
+    const guard = res.overlays.find((o) => o.kind === 'auto_member');
+    expect(guard?.label).toBe('Member # (auto-guard)');
+    expect(guard!.rect.y).toBeLessThan(0.31);
+  });
+
+  test('v0.4.2: extractOcrLines flattens tesseract.js v7 nested blocks/paragraphs/lines', () => {
+    const v7Page = {
+      text: 'line A\nline B',
+      blocks: [
+        {
+          paragraphs: [
+            {
+              lines: [
+                { text: 'line A', confidence: 90, bbox: { x0: 10, y0: 20, x1: 200, y1: 45 } },
+                { text: 'line B', confidence: 80, bbox: { x0: 10, y0: 60, x1: 200, y1: 85 } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    expect(extractOcrLines(v7Page).length).toBe(2);
+    expect(extractOcrLines(v7Page)[1].text).toBe('line B');
+    expect(extractOcrLines({ lines: [{ text: 'legacy' }] }).length).toBe(1);
+    expect(extractOcrLines(null)).toEqual([]);
+  });
+
+  test('v0.4.2: mapOcrBboxToOriginal accounts for crop offset and 12° deskew rotation', () => {
+    const baseMeta = {
+      origW: 1000,
+      origH: 2000,
+      cropX: 100,
+      cropY: 200,
+      cropW: 500,
+      cropH: 1000,
+      outW: 1000,
+      outH: 2000,
+      scale: 2,
+      angleDeg: 0,
+    };
+    const bbox = { x0: 200, y0: 200, x1: 800, y1: 260 };
+    const straight = mapOcrBboxToOriginal(bbox, 1000, 2000, baseMeta);
+    const tilted = mapOcrBboxToOriginal(bbox, 1000, 2000, { ...baseMeta, angleDeg: 12 });
+
+    for (const r of [straight, tilted]) {
+      expect(r.x).toBeGreaterThanOrEqual(0);
+      expect(r.y).toBeGreaterThanOrEqual(0);
+      expect(r.x + r.w).toBeLessThanOrEqual(1);
+      expect(r.y + r.h).toBeLessThanOrEqual(1);
+    }
+    // Crop starts at y=200/2000=0.1, bbox starts at y=100/2000=0.05 -> ~0.15 unrotated
+    expect(straight.y).toBeGreaterThan(0.12);
+    expect(straight.y).toBeLessThan(0.17);
+    // Rotation expands axis-aligned bounding box vertically
+    expect(tilted.h).toBeGreaterThan(straight.h);
   });
 });

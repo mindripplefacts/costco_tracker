@@ -362,6 +362,7 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
                 : 'Auto-hidden: below TOTAL (check Member # above)'}
             </p>
             <p>
+              {ocrResult.deskewAngleDeg ? `Straightened ${Math.abs(ocrResult.deskewAngleDeg)}° for scan. ` : ''}
               Drag the green corners to crop, drag the bottom bar to adjust, or drag inside to black out anything else.
             </p>
           </div>

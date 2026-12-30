@@ -301,3 +301,45 @@ export function parsePastedReceiptText(rawText: string, hints: ParseHints = {}):
   draft.scrubbedFields += scrubbedPiiLines;
   return draft;
 }
+
+/**
+ * Normalizes common Tesseract artifacts on tilted thermal Costco receipts before feeding
+ * into the shared deterministic parser (strips border glyphs, tildes, trailing colons/pipes,
+ * stray leading 1–2 char noise before 5–7 digit SKUs, and OCR tax-letter noise like "En"/"£").
+ */
+export function normalizeOcrLineForParsing(line: string): string {
+  let s = String(line || '')
+    .slice(0, MAX_LINE_LEN)
+    .replace(/[|~`^«»“”"'—–]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Strip stray trailing punctuation/pipes/single-char border artifacts after a price
+  s = s.replace(/\s*[:;.,|\\/[\]{}()]+$/g, '').trim();
+
+  // Collapse leading border/thumb noise before a 5–7 digit item number (e.g. "» 4 E 1072687 ...")
+  s = s.replace(/^[^0-9A-Za-z]*(?:[A-Za-z0-9]{1,2}\s+){0,3}(?=[E*]?\s*\d{5,7}\s+[A-Za-z]{2})/i, '');
+
+  // Collapse trailing OCR artifacts after tax flag (e.g. "14.43 En" -> "14.43 E", "18.49 £" -> "18.49 E")
+  s = s.replace(/(\d+\.\d{2})\s+[£€]$/i, '$1 E');
+  s = s.replace(/(\d+\.\d{2})\s+([AE])\s*[a-z0-9:;.,|]{0,2}$/i, '$1 $2');
+
+  // Repair OCR'd Costco discount lines like "3.03-A" or "3.00-R" -> preserve trailing "-"
+  s = s.replace(/(\d+\.\d{2})-([ARET])?$/i, (_, amt, flag) => `${amt}-${flag && /[AE]/i.test(flag) ? flag.toUpperCase() : 'A'}`);
+
+  // Strip stray leading symbol before SUBTOTAL / TAX / TOTAL / **** TOTAL
+  s = s.replace(/^[^A-Za-z*]+(?=(?:SUB[\s-]?TOTAL|TAX|\*+\s*TOTAL|TOTAL)\b)/i, '');
+
+  return s.trim();
+}
+
+export function parseOcrReceiptText(rawText: string, hints: ParseHints = {}): ParsedReceiptDraft {
+  const normalized = String(rawText || '')
+    .slice(0, 40_000)
+    .split(/\r?\n/)
+    .slice(0, 500)
+    .map(normalizeOcrLineForParsing)
+    .filter(Boolean)
+    .join('\n');
+  return parsePastedReceiptText(normalized, hints);
+}

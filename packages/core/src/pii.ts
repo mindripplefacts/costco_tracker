@@ -179,3 +179,20 @@ export function sanitizeItemNumber(raw: string): string {
 export function isValidItemNumber(raw: string): boolean {
   return /^\d{4,10}$/.test(raw);
 }
+
+const FUZZY_MEMBER_RE =
+  /(?:^|[^a-z])(?:om|wh|gs|exec|g0ld|gold)?\s*(?:m[e3a][mrn]{1,2}b[e3]r|mbr|m[e3]rber|rnember|marnber|ber\s+1\d{4,}|(?:111|112)\s*\d{6,10})(?:$|[^a-z])/i;
+
+/**
+ * Aggressive Costco membership-line detector for noisy/tilted OCR output.
+ * Matches fuzzy "Member" spellings and 10–14 digit runs starting with 111/112.
+ */
+export function isFuzzyMemberLine(line: string): boolean {
+  const safe = String(line || '').slice(0, MAX_LINE_LEN);
+  if (FUZZY_MEMBER_RE.test(safe)) return true;
+  const digits = safe.replace(/\D/g, '');
+  if (digits.length >= 10 && digits.length <= 14 && (digits.startsWith('111') || digits.startsWith('112'))) {
+    return true;
+  }
+  return false;
+}
