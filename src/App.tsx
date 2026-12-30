@@ -13,15 +13,21 @@ import {
 } from 'lucide-react';
 import type { Channel, InputMode, ParsedReceiptDraft, TrackedItemStatus } from '@core/types';
 import { getTodayIso } from '@core/eligibility';
+import { parsePastedReceiptText } from '@core/paste';
 import {
   auth,
+  completeEmailSignInLink,
+  getSavedEmailForLink,
+  isEmailSignInCallback,
   isEmbeddedPreview,
   normalizeLocalhostUrl,
   onAuthStateChanged,
+  sendEmailSignInLink,
   signInWithGoogle,
   signOutUser,
   type User,
 } from './lib/firebase';
+import { clearPendingDraft, loadPendingDraft, savePendingDraft } from './lib/draftStorage';
 import {
   deleteMyAccount,
   deleteTrackedItem,
@@ -42,6 +48,7 @@ import { ReviewItems } from './components/ReviewItems';
 import { TrackedView } from './components/TrackedView';
 import { SettingsView } from './components/SettingsView';
 import { LegalModal } from './components/LegalModal';
+import { SignInModal } from './components/SignInModal';
 
 type View = 'add' | 'tracked' | 'settings';
 type AddStep = 'choose' | 'crop' | 'review';
@@ -95,6 +102,11 @@ export const App: React.FC = () => {
   const [loadingTracked, setLoadingTracked] = useState(false);
   const [settingsWarehouse, setSettingsWarehouse] = useState('');
   const [settingsZip, setSettingsZip] = useState('');
+  const [signInOpen, setSignInOpen] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const [signInTitle, setSignInTitle] = useState<string>('Save & track prices');
+  const [emailConfirmNeeded, setEmailConfirmNeeded] = useState(false);
+  const [emailConfirmValue, setEmailConfirmValue] = useState('');
 
   const openLegalDoc = (doc: LegalDoc) => {
     setLegalDoc(doc);
@@ -130,10 +142,38 @@ export const App: React.FC = () => {
       .then(setHealth)
       .catch(() => null);
 
+    // Complete passwordless email-link sign-in if returning from inbox
+    if (isEmailSignInCallback()) {
+      const savedEmail = getSavedEmailForLink();
+      if (savedEmail) {
+        completeEmailSignInLink(savedEmail)
+          .then(() => {
+            setStatusMsg('Signed in! Your receipt draft is ready to save.');
+          })
+          .catch(() => {
+            setErrorMsg('That sign-in link expired or was already used. Request a fresh link to continue.');
+          });
+      } else {
+        setEmailConfirmNeeded(true);
+      }
+    }
+
+    // Restore any sanitized draft saved prior to Google/Email redirect (<60 min TTL)
+    const pending = loadPendingDraft();
+    if (pending) {
+      setDraft(pending.draft);
+      setInputMode(pending.inputMode);
+      setIdempotencyKey(pending.idempotencyKey);
+      setDraftKey((k) => k + 1);
+      setAddStep('review');
+    }
+
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (nextUser) {
+        setSignInOpen(false);
+        setSignInError(null);
         loadTracked();
         fetchProfile()
           .then((p) => {
@@ -174,13 +214,21 @@ export const App: React.FC = () => {
     }
   };
 
-  const ensureSignedIn = async (): Promise<User | null> => {
+  const openSignInModal = (title = 'Save & track prices') => {
+    setSignInTitle(title);
+    setSignInError(null);
+    setSignInOpen(true);
+  };
+
+  const handleGoogleSignIn = async (): Promise<User | null> => {
     if (auth.currentUser) return auth.currentUser;
     setAuthNotice(null);
+    setSignInError(null);
     setShowBrowserSignInLink(false);
     if (isEmbeddedPreview()) {
       setShowBrowserSignInLink(true);
-      setAuthNotice('Sign-in popup is blocked inside embedded previews. Open in a browser tab to sign in.');
+      setAuthNotice('Sign-in popup is blocked inside embedded previews. Open in a browser tab or use an email link.');
+      setSignInError('Google popups are blocked in preview panes — try "Email me a sign-in link" below.');
       return null;
     }
     try {
@@ -195,8 +243,42 @@ export const App: React.FC = () => {
       ) {
         setShowBrowserSignInLink(true);
       }
-      setAuthNotice('Google Sign-In could not complete here. Open the app in a normal browser tab to continue.');
+      setSignInError('Google Sign-In could not complete here. Try "Email me a sign-in link" below.');
       return null;
+    }
+  };
+
+  const handleSendEmailLink = async (email: string): Promise<boolean> => {
+    setSignInError(null);
+    try {
+      await sendEmailSignInLink(email);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('operation-not-allowed')) {
+        setSignInError('Email-link sign-in is not turned on yet. Use Continue with Google for now.');
+      } else {
+        setSignInError('Could not send sign-in link right now. Try Continue with Google or try again shortly.');
+      }
+      return false;
+    }
+  };
+
+  const handleConfirmEmailCallback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = emailConfirmValue.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setErrorMsg('Enter the email address where we sent your sign-in link.');
+      return;
+    }
+    setErrorMsg(null);
+    try {
+      await completeEmailSignInLink(trimmed);
+      setEmailConfirmNeeded(false);
+      setEmailConfirmValue('');
+      setStatusMsg('Signed in! Your receipt draft is ready to save.');
+    } catch {
+      setErrorMsg('Could not verify that email link. Request a fresh sign-in link to continue.');
     }
   };
 
@@ -215,18 +297,32 @@ export const App: React.FC = () => {
     setAddStep('crop');
   };
 
-  const openDraftReview = (nextDraft: ParsedReceiptDraft) => {
+  const openDraftReview = (nextDraft: ParsedReceiptDraft, nextMode?: InputMode) => {
+    const mode = nextMode || inputMode;
+    const key = generateIdempotencyKey();
     setDraft(nextDraft);
     setDraftKey((k) => k + 1);
-    setIdempotencyKey(generateIdempotencyKey());
+    setIdempotencyKey(key);
+    savePendingDraft(nextDraft, mode, key);
     setAddStep('review');
+  };
+
+  // Free, signed-out on-device OCR preview (zero photo upload, zero login wall)
+  const handleUseLocalDraft = (localDraft: ParsedReceiptDraft) => {
+    setErrorMsg(null);
+    setStatusMsg('Preview ready — nothing was uploaded. Check items and tap Save to track prices.');
+    setSelectedFile(null);
+    setInputMode('camera');
+    openDraftReview(localDraft, 'camera');
   };
 
   const handleParseCroppedImage = async (redactedJpegDataUrl: string) => {
     setErrorMsg(null);
     setStatusMsg(null);
-    const activeUser = await ensureSignedIn();
-    if (!activeUser) return;
+    if (!auth.currentUser) {
+      openSignInModal('Sign in to run AI photo scan');
+      return;
+    }
 
     setBusy(true);
     try {
@@ -238,7 +334,7 @@ export const App: React.FC = () => {
       });
       // Release unredacted local File immediately after parsing completes
       setSelectedFile(null);
-      openDraftReview(res.draft);
+      openDraftReview(res.draft, 'camera');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not parse receipt image.');
     } finally {
@@ -246,58 +342,51 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleParsePasted = async () => {
+  // Free, signed-out local paste parsing (no login wall!)
+  const handleParsePasted = () => {
     setErrorMsg(null);
     setStatusMsg(null);
     if (!pastedText.trim()) {
       setErrorMsg('Paste your receipt lines first (or tap "Try sample receipt").');
       return;
     }
-    const activeUser = await ensureSignedIn();
-    if (!activeUser) return;
-
-    setBusy(true);
-    try {
-      const res = await parseReceipt({
-        pastedText,
-        hintChannel: channelEdited ? hintChannel : undefined,
-        hintWarehouseId: /^\d{1,6}$/.test(hintWarehouseId) ? hintWarehouseId : undefined,
-        hintPurchaseDate: dateEdited ? hintPurchaseDate : undefined,
-      });
-      setInputMode('paste');
-      openDraftReview(res.draft);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not parse pasted text.');
-    } finally {
-      setBusy(false);
-    }
+    const nextDraft = parsePastedReceiptText(pastedText, {
+      hintChannel: channelEdited ? hintChannel : undefined,
+      hintWarehouseId: /^\d{1,6}$/.test(hintWarehouseId) ? hintWarehouseId : undefined,
+      hintPurchaseDate: dateEdited ? hintPurchaseDate : undefined,
+    });
+    setInputMode('paste');
+    openDraftReview(nextDraft, 'paste');
   };
 
   const handleStartManual = () => {
     setErrorMsg(null);
     setStatusMsg(null);
     setInputMode('manual');
-    openDraftReview({
-      channel: hintChannel,
-      warehouseId: hintChannel === 'online' ? null : hintWarehouseId || null,
-      zipCode: null,
-      purchaseDate: hintPurchaseDate,
-      subtotal: null,
-      tax: null,
-      items: [
-        {
-          itemNumber: '',
-          name: '',
-          qty: 1,
-          unitPricePaid: 0,
-          instantSavingsPerUnit: 0,
-          taxable: false,
-        },
-      ],
-      warnings: [],
-      extractor: 'manual',
-      scrubbedFields: 0,
-    });
+    openDraftReview(
+      {
+        channel: hintChannel,
+        warehouseId: hintChannel === 'online' ? null : hintWarehouseId || null,
+        zipCode: null,
+        purchaseDate: hintPurchaseDate,
+        subtotal: null,
+        tax: null,
+        items: [
+          {
+            itemNumber: '',
+            name: '',
+            qty: 1,
+            unitPricePaid: 0,
+            instantSavingsPerUnit: 0,
+            taxable: false,
+          },
+        ],
+        warnings: [],
+        extractor: 'manual',
+        scrubbedFields: 0,
+      },
+      'manual'
+    );
   };
 
   const handleSaveReceipt = async (payload: {
@@ -310,8 +399,27 @@ export const App: React.FC = () => {
     items: ParsedReceiptDraft['items'];
   }) => {
     setErrorMsg(null);
-    const activeUser = await ensureSignedIn();
-    if (!activeUser) return;
+    const updatedDraft: ParsedReceiptDraft = {
+      channel: payload.channel,
+      warehouseId: payload.warehouseId,
+      zipCode: payload.zipCode,
+      purchaseDate: payload.purchaseDate,
+      subtotal: payload.subtotal,
+      tax: payload.tax,
+      items: payload.items,
+      warnings: draft?.warnings || [],
+      extractor: draft?.extractor || 'manual',
+      scrubbedFields: draft?.scrubbedFields || 0,
+    };
+    const key = idempotencyKey || generateIdempotencyKey();
+    setDraft(updatedDraft);
+    setIdempotencyKey(key);
+    savePendingDraft(updatedDraft, inputMode, key);
+
+    if (!auth.currentUser) {
+      openSignInModal('Sign in to track these prices');
+      return;
+    }
 
     setBusy(true);
     try {
@@ -320,8 +428,9 @@ export const App: React.FC = () => {
         ...payload,
         timeZone: profile?.timeZone || browserTz,
         inputMode,
-        idempotencyKey,
+        idempotencyKey: key,
       });
+      clearPendingDraft();
       setStatusMsg(
         `Saved ${res.items.length} item${res.items.length === 1 ? '' : 's'} — 30-day window ends ${res.items[0]?.eligibleUntil}.`
       );
@@ -477,6 +586,11 @@ export const App: React.FC = () => {
     ) {
       return;
     }
+    if (view === 'add' && next !== 'add' && addStep === 'review' && draft) {
+      clearPendingDraft();
+      setDraft(null);
+      setAddStep('choose');
+    }
     setView(next);
     setErrorMsg(null);
     setStatusMsg(null);
@@ -512,12 +626,11 @@ export const App: React.FC = () => {
               ) : (
                 <button
                   type="button"
-                  onClick={() => ensureSignedIn()}
+                  onClick={() => openSignInModal('Sign in to your tracker')}
                   className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold whitespace-nowrap"
                 >
                   <LogIn className="w-4 h-4" />
-                  <span className="sm:hidden">Sign in</span>
-                  <span className="hidden sm:inline">Sign in with Google</span>
+                  <span>Sign in</span>
                 </button>
               )}
             </div>
@@ -526,6 +639,34 @@ export const App: React.FC = () => {
       </header>
 
       <main className="flex-1 max-w-3xl w-full mx-auto px-4 py-5 pb-28 space-y-4">
+        {emailConfirmNeeded && (
+          <form
+            onSubmit={handleConfirmEmailCallback}
+            className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-950 space-y-2.5"
+          >
+            <p className="font-semibold">Confirm your email to finish signing in</p>
+            <p className="text-xs text-emerald-900">
+              Looks like you opened this sign-in link in a different browser or device. Re-enter the email you used:
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="email"
+                required
+                placeholder="you@example.com"
+                value={emailConfirmValue}
+                onChange={(e) => setEmailConfirmValue(e.target.value)}
+                className="flex-1 h-[44px] rounded-lg border border-emerald-300 bg-white px-3 text-sm"
+              />
+              <button
+                type="submit"
+                className="min-h-[44px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold"
+              >
+                Finish sign-in
+              </button>
+            </div>
+          </form>
+        )}
+
         {authNotice && (
           <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 space-y-2">
             <div className="flex justify-between gap-2">
@@ -634,14 +775,12 @@ export const App: React.FC = () => {
                   <Camera className="w-4 h-4 text-emerald-600" />
                   Scan receipt photo
                 </h3>
-                {health && !health.imageExtractorReady && (
-                  <span className="rounded-full bg-amber-100 text-amber-800 text-[11px] font-medium px-2.5 py-0.5 whitespace-nowrap">
-                    Scanner key pending
-                  </span>
-                )}
+                <span className="rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-medium px-2.5 py-0.5 whitespace-nowrap">
+                  Auto-redacts on device
+                </span>
               </div>
               <p className="text-xs text-slate-600">
-                Take a photo or choose from your library. You’ll manually crop and black out private details before anything uploads.
+                Take a photo or choose from your library. We auto-hide your Member # and everything below TOTAL right on your device, with crop handles ready to adjust. No login needed to preview.
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <label className="cursor-pointer min-h-[46px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold text-center flex items-center justify-center gap-2">
@@ -694,7 +833,7 @@ export const App: React.FC = () => {
                   onClick={handleParsePasted}
                   className="flex-1 min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold disabled:opacity-50"
                 >
-                  {busy ? 'Parsing…' : 'Parse receipt text'}
+                  {busy ? 'Parsing…' : 'Preview receipt items'}
                 </button>
                 <button
                   type="button"
@@ -715,11 +854,13 @@ export const App: React.FC = () => {
             busy={busy}
             processorName={health?.processorName}
             trainingNotice={health?.trainingNotice}
+            aiScanReady={Boolean(health?.imageExtractorReady)}
             onCancel={() => {
               setSelectedFile(null);
               setAddStep('choose');
             }}
-            onConfirm={handleParseCroppedImage}
+            onUseLocalDraft={handleUseLocalDraft}
+            onConfirmImageUpload={handleParseCroppedImage}
           />
         )}
 
@@ -741,7 +882,7 @@ export const App: React.FC = () => {
             items={tracked}
             busyId={deletingId}
             onSignIn={() => {
-              ensureSignedIn();
+              openSignInModal('Sign in to view tracked items');
             }}
             onAddReceipt={() => {
               switchView('add');
@@ -766,7 +907,10 @@ export const App: React.FC = () => {
             onToggleEmailAlerts={handleToggleEmailAlerts}
             onSaveDefaults={handleSaveDefaults}
             onExportData={handleExportData}
-            onSignOut={() => signOutUser().then(() => setView('add'))}
+            onSignOut={() => {
+              clearPendingDraft();
+              signOutUser().then(() => setView('add'));
+            }}
             onDeleteAccount={handleDeleteAccount}
           />
         )}
@@ -819,6 +963,19 @@ export const App: React.FC = () => {
           doc={legalDoc}
           processorName={health?.processorName}
           onClose={() => openLegalDoc(null)}
+        />
+      )}
+
+      {signInOpen && (
+        <SignInModal
+          title={signInTitle}
+          busy={busy}
+          error={signInError}
+          onGoogleSignIn={async () => {
+            await handleGoogleSignIn();
+          }}
+          onSendEmailLink={handleSendEmailLink}
+          onClose={() => setSignInOpen(false)}
         />
       )}
     </div>

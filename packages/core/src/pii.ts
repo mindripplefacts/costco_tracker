@@ -25,6 +25,10 @@ const STRICT_PII_KEYWORDS: readonly string[] = [
   'TSI',
   'ARC',
   'SEQ',
+  'APP#',
+  'DOB',
+  'BIRTH',
+  'KEYED',
   'ACCT',
   'ACCOUNT',
   'OPERATOR',
@@ -40,17 +44,19 @@ const STRICT_PII_KEYWORDS: readonly string[] = [
 // Precompiled once at module load (avoids recompiling RegExp inside loops)
 const STRICT_PII_MATCHERS: readonly { kw: string; re: RegExp }[] = STRICT_PII_KEYWORDS.map((kw) => ({
   kw,
-  re: new RegExp(`(?:^|[^A-Z0-9])${kw.replace(/\s+/g, '\\s+')}(?:[^A-Z0-9]|$)`, 'i'),
+  re: kw.endsWith('#')
+    ? new RegExp(`(?:^|[^A-Z0-9])${kw.replace('#', '\\s*#')}`, 'i')
+    : new RegExp(`(?:^|[^A-Z0-9])${kw.replace(/\s+/g, '\\s+')}(?:[^A-Z0-9]|$)`, 'i'),
 }));
 
-// Ambiguous words ("CARD", "CHIP", "DEBIT", "TERM", "REF", "OP#", "INV#")
+// Ambiguous words ("CARD", "CHIP", "DEBIT", "TERM", "REF", "OP#", "INV#", "APP")
 // only treated as PII when paired with payment/receipt metadata context.
 const CONTEXTUAL_PII_RE =
-  /(?:^|\W)(?:OP#|INV#|TERM#|TRAN#|REF#)\s*\d|(?:^|\W)(?:DEBIT|CREDIT)\s+(?:CARD|TEND|PURCHASE|XXXX|\*+)|(?:^|\W)(?:CHIP)\s+(?:READ|CARD|INSERT|TAP)/i;
+  /(?:^|\W)(?:OP#|INV#|TERM#|TRAN#|REF#|SEQ#|APP#?)\s*:?\s*[A-Z0-9]{2,}|(?:^|\W)(?:DEBIT|CREDIT)\s+(?:CARD|TEND|PURCHASE|XXXX|\*+)|(?:^|\W)(?:CHIP)\s+(?:READ|CARD|INSERT|TAP)|(?:DATE|TE)\s+OF\s+BIRTH/i;
 
-// Non-backtracking keyword redaction (single separator class, no adjacent \s*)
+// Non-backtracking keyword redaction (handles optional "OM "/"EXEC "/"GOLD STAR " prefix and spaced digit groups)
 const KEYWORD_VALUE_RE =
-  /(?:^|(?<=\s))(?:MEMBER|MBR|AUTH|APPR|APPROVAL|AID|TVR|IAD|TSI|ARC|SEQ|REF|ACCT|ACCOUNT|OP#|OPERATOR|CASHIER|TERM|TERMINAL|TRAN|INV#|INVOICE|RESP)(?:[:#]{1,2}\s*|\s+)[^\s]+/gi;
+  /(?:^|(?<=\s))(?:(?:OM|WH|GS|EXEC|GOLD\s+STAR)\s+)?(?:MEMBER|MBR|AUTH|APPR|APPROVAL|APP#|AID|TVR|IAD|TSI|ARC|SEQ#|SEQ|REF|ACCT|ACCOUNT|OP#|OPERATOR|CASHIER|TERM|TERMINAL|TRAN|INV#|INVOICE|RESP)(?:[:#]{1,2}\s*|\s+)[^\s]+(?:\s+\d{2,6}(?=\s|$))?/gi;
 
 // Multi-word cashier/operator names ("CASHIER JANE DOE" -> "[REDACTED]")
 const PERSON_LINE_RE =
@@ -64,9 +70,12 @@ const EMAIL_GLOBAL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const PHONE_TEST_RE = /(?:\+1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}/;
 const PHONE_GLOBAL_RE = /(?:\+1[-.\s]?)?\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/g;
 
-// Masked card tails: XXXX1234, **** 4321, ••••1234, ####1234, x1234
-const MASKED_CARD_TEST_RE = /(?:[X*•#]{2,}|x(?=\d{4}\b))[- ]?\d{2,6}\b/i;
-const MASKED_CARD_GLOBAL_RE = /(?:[X*•#]{2,}|x(?=\d{4}\b))[- ]?\d{2,6}\b/gi;
+// Masked card tails: XXXX1234, **** 4321, ••••1234, ####1234, **1234, x1234
+// Excludes real Costco starred product lines like "**KS BATH** 18.73 A"
+const MASKED_CARD_TEST_RE =
+  /(?<![A-Za-z0-9])(?:[X*•#]{3,}|[X*•#]{2}(?=[- ]?\d{4}\b)|x(?=\d{4}\b))[- ]?\d{2,6}\b/i;
+const MASKED_CARD_GLOBAL_RE =
+  /(?<![A-Za-z0-9])(?:[X*•#]{3,}|[X*•#]{2}(?=[- ]?\d{4}\b)|x(?=\d{4}\b))[- ]?\d{2,6}\b/gi;
 
 // Standalone 10-20 digit runs (bounded separators to prevent ReDoS)
 const LONG_DIGIT_RUN_TEST_RE = /(?<![0-9A-Za-z])\d(?:[- ]?\d){9,19}(?![0-9A-Za-z])/;

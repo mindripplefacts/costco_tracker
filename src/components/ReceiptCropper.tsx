@@ -1,241 +1,237 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crop, Eraser, RotateCcw, ShieldAlert, Undo2 } from 'lucide-react';
-
-interface Rect {
-  x: number; // normalized 0..1 relative to image
-  y: number;
-  w: number;
-  h: number;
-}
+import { CheckCircle2, Eraser, RotateCcw, ShieldAlert, Sparkles, Undo2, X } from 'lucide-react';
+import type { ParsedReceiptDraft } from '@core/types';
+import {
+  runOnDeviceReceiptOcr,
+  type AutoRedactResult,
+  type NormalizedRect,
+  type RedactionOverlay,
+} from '../lib/receiptOcr';
 
 interface ReceiptCropperProps {
   file: File;
   busy?: boolean;
   processorName?: string;
   trainingNotice?: string;
+  aiScanReady?: boolean;
   onCancel: () => void;
-  onConfirm: (redactedJpegDataUrl: string) => void;
+  onUseLocalDraft: (draft: ParsedReceiptDraft) => void;
+  onConfirmImageUpload: (redactedJpegDataUrl: string) => void;
 }
+
+type HandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+type DragMode =
+  | { kind: 'crop_handle'; handle: HandleId; startPt: { x: number; y: number }; startCrop: NormalizedRect }
+  | { kind: 'curtain_top'; overlayId: string }
+  | { kind: 'manual_mask'; startPt: { x: number; y: number }; curPt: { x: number; y: number } };
 
 // Width-based scaling keeps tall 1:5 thermal Costco receipts legible for OCR
 const MAX_OUT_WIDTH = 1200;
 const MAX_OUT_HEIGHT = 4096;
-const MAX_PREVIEW_WIDTH = 900;
-const MIN_DRAG_PX = 6;
+const MIN_CROP_SIZE = 0.14;
+const MIN_MASK_NORM = 0.015;
+
+const DEFAULT_CROP: NormalizedRect = { x: 0.03, y: 0.04, w: 0.94, h: 0.88 };
+const FALLBACK_CURTAIN_OVERLAY: RedactionOverlay = {
+  id: 'default_curtain',
+  kind: 'auto_total_curtain',
+  label: 'Below TOTAL (drag top bar)',
+  rect: { x: 0, y: 0.8, w: 1, h: 0.2 },
+};
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+function applyCropHandle(start: NormalizedRect, handle: HandleId, dx: number, dy: number): NormalizedRect {
+  let left = start.x;
+  let top = start.y;
+  let right = start.x + start.w;
+  let bottom = start.y + start.h;
+
+  if (handle.includes('w')) left = Math.min(right - MIN_CROP_SIZE, Math.max(0, start.x + dx));
+  if (handle.includes('e')) right = Math.max(left + MIN_CROP_SIZE, Math.min(1, start.x + start.w + dx));
+  if (handle.includes('n')) top = Math.min(bottom - MIN_CROP_SIZE, Math.max(0, start.y + dy));
+  if (handle.includes('s')) bottom = Math.max(top + MIN_CROP_SIZE, Math.min(1, start.y + start.h + dy));
+
+  return { x: left, y: top, w: right - left, h: bottom - top };
+}
 
 /**
- * v1 Guided Crop + Touch/Stylus Blackout Canvas (manual redaction only; auto-redaction planned).
- * - Renders base image onto an offscreen canvas once (no texture reallocation on drag)
- * - Locks activePointerId so iPad palm/multi-touch never corrupts a box
- * - Discards partial drag on pointercancel (safe on iOS Safari edge swipe / notification shade)
- * - Scales by width so tall Costco receipts stay readable
- * - Re-encodes to a fresh JPEG canvas (strips EXIF + destroys masked pixels)
+ * Crop-first Receipt Editor with lazy on-device OCR auto-redaction:
+ * - Always-on 8-handle crop frame (no mode toggle needed; >=44x44px hit targets)
+ * - Auto-places Member #, DOB/ID, Phone #, and a full-width "Below TOTAL" curtain
+ * - Dragging inside the crop frame draws extra manual blackout boxes anytime
+ * - Re-encodes to a fresh JPEG canvas (strips EXIF + permanently destroys masked pixels)
  */
 export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
   file,
   busy = false,
   processorName = 'configured AI receipt parser',
   trainingNotice = 'Cover or crop out private details before uploading.',
+  aiScanReady = false,
   onCancel,
-  onConfirm,
+  onUseLocalDraft,
+  onConfirmImageUpload,
 }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
-  const rafRef = useRef<number | null>(null);
+  const cancelledOcrRef = useRef(false);
 
+  const [imgUrl, setImgUrl] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
-  const [tool, setTool] = useState<'mask' | 'crop'>('mask');
-  const [crop, setCrop] = useState<Rect>({ x: 0.02, y: 0.08, w: 0.96, h: 0.84 });
-  const [masks, setMasks] = useState<Rect[]>([]);
-  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
-  const [dragCurrent, setDragCurrent] = useState<{ x: number; y: number } | null>(null);
-  const [confirmedNoMask, setConfirmedNoMask] = useState(false);
+  const [ocrState, setOcrState] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
+  const [ocrPct, setOcrPct] = useState(0);
+  const [ocrResult, setOcrResult] = useState<AutoRedactResult | null>(null);
+
+  const [crop, setCrop] = useState<NormalizedRect>(DEFAULT_CROP);
+  const [overlays, setOverlays] = useState<RedactionOverlay[]>([FALLBACK_CURTAIN_OVERLAY]);
+  const [drag, setDrag] = useState<DragMode | null>(null);
+  const [confirmedSafe, setConfirmedSafe] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let active = true;
     const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      if (!active) return;
-      imgRef.current = img;
-
-      // Pre-render downscaled base preview once for smooth 60fps drag overlays
-      const scale = Math.min(1, MAX_PREVIEW_WIDTH / Math.max(1, img.naturalWidth));
-      const base = document.createElement('canvas');
-      base.width = Math.max(1, Math.round(img.naturalWidth * scale));
-      base.height = Math.max(1, Math.round(img.naturalHeight * scale));
-      const bctx = base.getContext('2d');
-      if (bctx) {
-        bctx.drawImage(img, 0, 0, base.width, base.height);
-      }
-      baseCanvasRef.current = base;
-
-      const canvas = canvasRef.current;
-      if (canvas) {
-        canvas.width = base.width;
-        canvas.height = base.height;
-      }
-      setLoaded(true);
-    };
-    img.onerror = () => {
-      if (!active) return;
-      setError('Could not open that photo. On iPhone, choose JPEG/PNG (or Settings → Camera → Formats → Most Compatible).');
-    };
-    img.src = url;
+    setImgUrl(url);
+    cancelledOcrRef.current = false;
     return () => {
-      active = false;
+      cancelledOcrRef.current = true;
       URL.revokeObjectURL(url);
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-      // Release WebKit canvas backing memory explicitly
-      if (baseCanvasRef.current) {
-        baseCanvasRef.current.width = 0;
-        baseCanvasRef.current.height = 0;
-      }
-      if (canvasRef.current) {
-        canvasRef.current.width = 0;
-        canvasRef.current.height = 0;
-      }
     };
   }, [file]);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    const base = baseCanvasRef.current;
-    if (!canvas || !base || !loaded) return;
+  const handleImageLoad = async (e: React.SyntheticEvent<HTMLImageElement>) => {
+    const img = e.currentTarget;
+    imgRef.current = img;
+    setLoaded(true);
+    setError(null);
 
-    if (canvas.width !== base.width || canvas.height !== base.height) {
-      canvas.width = base.width;
-      canvas.height = base.height;
+    // Automatically run lazy on-device OCR for auto-redaction + free local preview
+    setOcrState('running');
+    setOcrPct(0);
+    try {
+      const res = await runOnDeviceReceiptOcr(img, (pct) => {
+        if (!cancelledOcrRef.current) setOcrPct(pct);
+      });
+      if (cancelledOcrRef.current) return;
+      setOcrResult(res);
+      setOverlays(res.overlays);
+      setCrop(res.suggestedCrop);
+      setOcrState('done');
+    } catch {
+      if (cancelledOcrRef.current) return;
+      setOcrState('error');
     }
+  };
 
-    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    rafRef.current = requestAnimationFrame(() => {
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      const cw = canvas.width;
-      const ch = canvas.height;
-
-      ctx.clearRect(0, 0, cw, ch);
-      ctx.drawImage(base, 0, 0);
-
-      // Shade excluded crop border
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.56)';
-      const cx = crop.x * cw;
-      const cy = crop.y * ch;
-      const crw = crop.w * cw;
-      const crh = crop.h * ch;
-      ctx.fillRect(0, 0, cw, cy);
-      ctx.fillRect(0, cy + crh, cw, ch - (cy + crh));
-      ctx.fillRect(0, cy, cx, crh);
-      ctx.fillRect(cx + crw, cy, cw - (cx + crw), crh);
-
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(cx, cy, crw, crh);
-
-      // Solid opaque blackout boxes
-      ctx.fillStyle = '#020617';
-      for (const m of masks) {
-        ctx.fillRect(Math.floor(m.x * cw), Math.floor(m.y * ch), Math.ceil(m.w * cw), Math.ceil(m.h * ch));
-      }
-
-      if (dragStart && dragCurrent) {
-        const rx = Math.min(dragStart.x, dragCurrent.x) * cw;
-        const ry = Math.min(dragStart.y, dragCurrent.y) * ch;
-        const rw = Math.abs(dragCurrent.x - dragStart.x) * cw;
-        const rh = Math.abs(dragCurrent.y - dragStart.y) * ch;
-        if (tool === 'mask') {
-          ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
-          ctx.fillRect(rx, ry, rw, rh);
-          ctx.strokeStyle = '#f59e0b';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(rx, ry, rw, rh);
-        } else {
-          ctx.strokeStyle = '#34d399';
-          ctx.lineWidth = 2.5;
-          ctx.setLineDash([8, 6]);
-          ctx.strokeRect(rx, ry, rw, rh);
-          ctx.setLineDash([]);
-        }
-      }
-    });
-  }, [loaded, crop, masks, dragStart, dragCurrent, tool]);
-
-  const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
+  const getNormPt = (e: React.PointerEvent): { x: number; y: number } => {
+    const el = stageRef.current;
+    if (!el) return { x: 0, y: 0 };
+    const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
     return {
-      x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
-      y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
+      x: clamp01((e.clientX - rect.left) / rect.width),
+      y: clamp01((e.clientY - rect.top) / rect.height),
     };
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (activePointerIdRef.current !== null) return; // ignore secondary touch / palm
+  const startDrag = (e: React.PointerEvent, mode: DragMode) => {
+    if (activePointerIdRef.current !== null) return; // palm / secondary touch guard
+    e.stopPropagation();
     activePointerIdRef.current = e.pointerId;
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      stageRef.current?.setPointerCapture(e.pointerId);
     } catch {
       // Safe fallback for synthetic WebKit pointer events
     }
-    const pt = getNormalizedPoint(e);
-    setDragStart(pt);
-    setDragCurrent(pt);
+    setDrag(mode);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (activePointerIdRef.current !== e.pointerId || !dragStart) return;
-    setDragCurrent(getNormalizedPoint(e));
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!loaded || activePointerIdRef.current !== null) return;
+    const pt = getNormPt(e);
+    startDrag(e, { kind: 'manual_mask', startPt: pt, curPt: pt });
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== e.pointerId || !drag) return;
+    const pt = getNormPt(e);
+    if (drag.kind === 'crop_handle') {
+      const dx = pt.x - drag.startPt.x;
+      const dy = pt.y - drag.startPt.y;
+      setCrop(applyCropHandle(drag.startCrop, drag.handle, dx, dy));
+    } else if (drag.kind === 'curtain_top') {
+      const clampedY = Math.min(0.96, Math.max(0.08, pt.y));
+      setOverlays((prev) =>
+        prev.map((ov) =>
+          ov.id === drag.overlayId
+            ? { ...ov, rect: { x: 0, y: clampedY, w: 1, h: clamp01(1 - clampedY) } }
+            : ov
+        )
+      );
+    } else if (drag.kind === 'manual_mask') {
+      setDrag({ ...drag, curPt: pt });
+    }
+  };
+
+  const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
-    if (!dragStart || !dragCurrent) {
-      setDragStart(null);
-      setDragCurrent(null);
-      return;
-    }
-
-    const canvas = canvasRef.current;
-    const rect = canvas?.getBoundingClientRect();
-    const x = Math.min(dragStart.x, dragCurrent.x);
-    const y = Math.min(dragStart.y, dragCurrent.y);
-    const w = Math.abs(dragCurrent.x - dragStart.x);
-    const h = Math.abs(dragCurrent.y - dragStart.y);
-
-    const pxW = rect ? w * rect.width : 0;
-    const pxH = rect ? h * rect.height : 0;
-
-    if (pxW >= MIN_DRAG_PX && pxH >= MIN_DRAG_PX) {
-      if (tool === 'mask') {
-        setMasks((prev) => [...prev, { x, y, w, h }]);
-      } else {
-        setCrop({ x, y, w, h });
+    if (drag?.kind === 'manual_mask') {
+      const x = Math.min(drag.startPt.x, drag.curPt.x);
+      const y = Math.min(drag.startPt.y, drag.curPt.y);
+      const w = Math.abs(drag.curPt.x - drag.startPt.x);
+      const h = Math.abs(drag.curPt.y - drag.startPt.y);
+      if (w >= MIN_MASK_NORM && h >= MIN_MASK_NORM) {
+        setOverlays((prev) => [
+          ...prev,
+          { id: `manual_${Date.now()}`, kind: 'manual', label: 'Blackout', rect: { x, y, w, h } },
+        ]);
       }
     }
-    setDragStart(null);
-    setDragCurrent(null);
+    setDrag(null);
   };
 
-  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handleStagePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
-    setDragStart(null);
-    setDragCurrent(null);
+    setDrag(null);
   };
 
-  const handleConfirm = () => {
+  const removeOverlay = (id: string) => {
+    setOverlays((prev) => prev.filter((o) => o.id !== id));
+  };
+
+  const undoManual = () => {
+    const idx = [...overlays].map((o) => o.kind).lastIndexOf('manual');
+    if (idx === -1) return;
+    setOverlays((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const resetAll = () => {
+    if (ocrResult) {
+      setOverlays(ocrResult.overlays);
+      setCrop(ocrResult.suggestedCrop);
+    } else {
+      setOverlays([FALLBACK_CURTAIN_OVERLAY]);
+      setCrop(DEFAULT_CROP);
+    }
+    setError(null);
+  };
+
+  const manualCount = overlays.filter((o) => o.kind === 'manual').length;
+  const hasCurtain = overlays.some((o) => o.kind === 'auto_total_curtain');
+  const needsConfirmCheckbox =
+    !ocrResult?.totalFound || !hasCurtain || overlays.length === 0;
+
+  const exportRedactedJpeg = () => {
     if (busy) return;
     const img = imgRef.current;
     if (!img) return;
-    if (masks.length === 0 && !confirmedNoMask) {
-      setError('Please check the confirmation box below or black out any private lines before scanning.');
+    if (needsConfirmCheckbox && !confirmedSafe) {
+      setError('Check the privacy confirmation box below before sending this cropped image.');
       return;
     }
     setError(null);
@@ -245,9 +241,7 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
     const sw = Math.max(1, Math.ceil(crop.w * img.naturalWidth));
     const sh = Math.max(1, Math.ceil(crop.h * img.naturalHeight));
 
-    const widthScale = MAX_OUT_WIDTH / sw;
-    const heightScale = MAX_OUT_HEIGHT / sh;
-    const outScale = Math.min(1, widthScale, heightScale);
+    const outScale = Math.min(1, MAX_OUT_WIDTH / sw, MAX_OUT_HEIGHT / sh);
     const ow = Math.max(1, Math.round(sw * outScale));
     const oh = Math.max(1, Math.round(sh * outScale));
 
@@ -256,7 +250,7 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
     out.height = oh;
     const ctx = out.getContext('2d');
     if (!ctx) {
-      setError('Canvas export is unavailable on this browser.');
+      setError('Image export is unavailable on this browser.');
       return;
     }
 
@@ -264,9 +258,10 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
     ctx.fillRect(0, 0, ow, oh);
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, ow, oh);
 
-    // Outward-rounded solid black rectangles guarantee masked edges are never leaked
+    // Solid opaque blackout pixels permanently overwrite redacted regions
     ctx.fillStyle = '#000000';
-    for (const m of masks) {
+    for (const ov of overlays) {
+      const m = ov.rect;
       const mx = Math.floor(((m.x * img.naturalWidth - sx) / sw) * ow);
       const my = Math.floor(((m.y * img.naturalHeight - sy) / sh) * oh);
       const mw = Math.ceil(((m.w * img.naturalWidth) / sw) * ow);
@@ -279,30 +274,83 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
     out.height = 0;
 
     if (!dataUrl || dataUrl === 'data:,') {
-      setError('Your browser ran out of memory exporting this photo. Try cropping tighter or using Paste/Type mode.');
+      setError('Browser ran out of memory exporting this photo. Try cropping tighter or using Paste mode.');
       return;
     }
     if (dataUrl.length > 5_900_000) {
-      setError('Cropped image is still too large (>4.4 MB). Crop tighter to just the item lines and try again.');
+      setError('Cropped image is too large (>4.4 MB). Drag the crop handles tighter around the items.');
       return;
     }
-    onConfirm(dataUrl);
+    onConfirmImageUpload(dataUrl);
   };
 
+  const handles: { id: HandleId; style: React.CSSProperties; cursor: string }[] = [
+    { id: 'nw', style: { left: 0, top: 0 }, cursor: 'nwse-resize' },
+    { id: 'n', style: { left: '50%', top: 0 }, cursor: 'ns-resize' },
+    { id: 'ne', style: { left: '100%', top: 0 }, cursor: 'nesw-resize' },
+    { id: 'e', style: { left: '100%', top: '50%' }, cursor: 'ew-resize' },
+    { id: 'se', style: { left: '100%', top: '100%' }, cursor: 'nwse-resize' },
+    { id: 's', style: { left: '50%', top: '100%' }, cursor: 'ns-resize' },
+    { id: 'sw', style: { left: 0, top: '100%' }, cursor: 'nesw-resize' },
+    { id: 'w', style: { left: 0, top: '50%' }, cursor: 'ew-resize' },
+  ];
+
+  const liveManualRect =
+    drag?.kind === 'manual_mask'
+      ? {
+          x: Math.min(drag.startPt.x, drag.curPt.x),
+          y: Math.min(drag.startPt.y, drag.curPt.y),
+          w: Math.abs(drag.curPt.x - drag.startPt.x),
+          h: Math.abs(drag.curPt.y - drag.startPt.y),
+        }
+      : null;
+
   return (
-    <div className="space-y-4">
-      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950 flex gap-2.5">
-        <ShieldAlert className="w-5 h-5 shrink-0 text-amber-700 mt-0.5" />
-        <div className="space-y-1">
-          <p className="font-semibold text-sm">Manual redaction only in this version</p>
-          <p>
-            Drag to <strong>black out</strong> your membership #, barcode, payment card lines, and cashier name — or crop to just the items, warehouse #, and date. Pixels outside the crop and under black boxes are destroyed on your device before upload.
-          </p>
-          <p className="text-amber-900/90">
-            Sent in memory to <strong>{processorName}</strong> for extraction and never stored by us. {trainingNotice}
-          </p>
+    <div className="space-y-3">
+      {/* Status banner */}
+      {ocrState === 'running' ? (
+        <div className="rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-950 flex items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <p className="font-semibold text-sm">Finding Member # &amp; TOTAL on your device…</p>
+            <p>Nothing uploaded ({ocrPct}%). You can also drag crop handles anytime.</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              cancelledOcrRef.current = true;
+              setOcrState('done');
+            }}
+            className="min-h-[44px] px-3 rounded-lg border border-sky-300 bg-white font-semibold shrink-0"
+          >
+            Skip
+          </button>
         </div>
-      </div>
+      ) : ocrState === 'done' && ocrResult?.totalFound ? (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950 flex gap-2.5">
+          <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-semibold text-sm">
+              Auto-hidden: {ocrResult.memberFound ? 'Member # + ' : ''}everything below TOTAL
+            </p>
+            <p>
+              Drag the green corners to crop, drag the bottom bar to adjust, or drag inside to black out anything else.
+            </p>
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950 flex gap-2.5">
+          <ShieldAlert className="w-5 h-5 shrink-0 text-amber-700 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-semibold text-sm">Double-check the redaction boxes</p>
+            <p>
+              {ocrState === 'error'
+                ? 'On-device scan could not run on this photo. '
+                : 'We could not confidently locate TOTAL. '}
+              Drag the green corners to crop, pull the bottom bar right below <strong>TOTAL</strong>, and drag over your Member #.
+            </p>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
@@ -310,105 +358,246 @@ export const ReceiptCropper: React.FC<ReceiptCropperProps> = ({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setTool('mask')}
-          className={`min-h-[44px] flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium transition ${
-            tool === 'mask'
-              ? 'bg-slate-900 text-white'
-              : 'bg-white border border-slate-300 text-slate-700'
-          }`}
-        >
-          <Eraser className="w-4 h-4" />
-          Black out
-        </button>
-        <button
-          type="button"
-          onClick={() => setTool('crop')}
-          className={`min-h-[44px] flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium transition ${
-            tool === 'crop'
-              ? 'bg-slate-900 text-white'
-              : 'bg-white border border-slate-300 text-slate-700'
-          }`}
-        >
-          <Crop className="w-4 h-4" />
-          Crop box
-        </button>
-        <button
-          type="button"
-          onClick={() => setMasks((prev) => prev.slice(0, -1))}
-          disabled={masks.length === 0}
-          className="min-h-[44px] flex items-center gap-1 px-3 py-2 rounded-lg text-sm bg-white border border-slate-300 text-slate-700 disabled:opacity-40"
-        >
-          <Undo2 className="w-4 h-4" />
-          Undo
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setMasks([]);
-            setCrop({ x: 0.02, y: 0.08, w: 0.96, h: 0.84 });
-          }}
-          className="min-h-[44px] flex items-center gap-1 px-3 py-2 rounded-lg text-sm bg-white border border-slate-300 text-slate-700"
-        >
-          <RotateCcw className="w-4 h-4" />
-          Reset
-        </button>
+      {/* Quick toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs text-slate-600 flex items-center gap-1.5">
+          <Eraser className="w-3.5 h-3.5" />
+          Drag inside photo to add blackout
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={undoManual}
+            disabled={manualCount === 0}
+            className="min-h-[44px] flex items-center gap-1 px-3 rounded-lg text-xs font-medium bg-white border border-slate-300 text-slate-700 disabled:opacity-40"
+          >
+            <Undo2 className="w-4 h-4" />
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={resetAll}
+            className="min-h-[44px] flex items-center gap-1 px-3 rounded-lg text-xs font-medium bg-white border border-slate-300 text-slate-700"
+          >
+            <RotateCcw className="w-4 h-4" />
+            Reset
+          </button>
+        </div>
       </div>
 
-      <div className="rounded-xl overflow-hidden border border-slate-300 bg-slate-900 flex justify-center">
-        {loaded ? (
-          <canvas
-            ref={canvasRef}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerCancel}
-            className="max-h-[58vh] w-auto max-w-full touch-none cursor-crosshair select-none"
-          />
+      {/* Unified crop + redaction stage */}
+      <div className="rounded-xl overflow-hidden border border-slate-300 bg-slate-900 flex justify-center p-1">
+        {imgUrl ? (
+          <div
+            ref={stageRef}
+            onPointerDown={handleStagePointerDown}
+            onPointerMove={handleStagePointerMove}
+            onPointerUp={handleStagePointerUp}
+            onPointerCancel={handleStagePointerCancel}
+            className="relative inline-block max-w-full touch-none select-none cursor-crosshair"
+          >
+            <img
+              src={imgUrl}
+              alt="Receipt preview"
+              draggable={false}
+              onLoad={handleImageLoad}
+              onError={() =>
+                setError(
+                  'Could not open that photo. On iPhone, pick JPEG/PNG (or Settings → Camera → Formats → Most Compatible).'
+                )
+              }
+              className="block max-h-[60vh] w-auto max-w-full pointer-events-none"
+            />
+
+            {loaded && (
+              <>
+                {/* Shaded excluded crop regions */}
+                <div className="absolute inset-x-0 top-0 bg-slate-950/60 pointer-events-none" style={{ height: `${crop.y * 100}%` }} />
+                <div
+                  className="absolute inset-x-0 bottom-0 bg-slate-950/60 pointer-events-none"
+                  style={{ height: `${(1 - crop.y - crop.h) * 100}%` }}
+                />
+                <div
+                  className="absolute left-0 bg-slate-950/60 pointer-events-none"
+                  style={{ top: `${crop.y * 100}%`, height: `${crop.h * 100}%`, width: `${crop.x * 100}%` }}
+                />
+                <div
+                  className="absolute right-0 bg-slate-950/60 pointer-events-none"
+                  style={{
+                    top: `${crop.y * 100}%`,
+                    height: `${crop.h * 100}%`,
+                    width: `${(1 - crop.x - crop.w) * 100}%`,
+                  }}
+                />
+
+                {/* Tagged auto/manual redaction overlays */}
+                {overlays.map((ov) => {
+                  const isCurtain = ov.kind === 'auto_total_curtain';
+                  return (
+                    <div
+                      key={ov.id}
+                      style={{
+                        left: `${ov.rect.x * 100}%`,
+                        top: `${ov.rect.y * 100}%`,
+                        width: `${ov.rect.w * 100}%`,
+                        height: `${ov.rect.h * 100}%`,
+                      }}
+                      className={`absolute bg-slate-950/95 border ${
+                        isCurtain ? 'border-t-4 border-t-amber-400 border-slate-800' : 'border-amber-400/80'
+                      }`}
+                    >
+                      {isCurtain ? (
+                        <div
+                          onPointerDown={(e) => startDrag(e, { kind: 'curtain_top', overlayId: ov.id })}
+                          className="absolute -top-5 inset-x-0 h-[44px] flex items-center justify-center cursor-ns-resize"
+                        >
+                          <span className="rounded-full bg-amber-400 text-slate-950 text-[10px] font-bold px-2.5 py-0.5 shadow-sm whitespace-nowrap">
+                            ↕ {ov.label}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="absolute -top-5 left-0 flex items-center gap-1">
+                          <span className="rounded bg-amber-400 text-slate-950 text-[10px] font-bold px-1.5 py-0.5 whitespace-nowrap">
+                            {ov.label}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${ov.label}`}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeOverlay(ov.id);
+                            }}
+                            className="w-6 h-6 rounded-full bg-white text-slate-900 shadow flex items-center justify-center"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Live manual blackout preview */}
+                {liveManualRect && (
+                  <div
+                    style={{
+                      left: `${liveManualRect.x * 100}%`,
+                      top: `${liveManualRect.y * 100}%`,
+                      width: `${liveManualRect.w * 100}%`,
+                      height: `${liveManualRect.h * 100}%`,
+                    }}
+                    className="absolute bg-slate-950/85 border-2 border-amber-400 pointer-events-none"
+                  />
+                )}
+
+                {/* Always-on green crop frame with 8 >=44px drag handles */}
+                <div
+                  style={{
+                    left: `${crop.x * 100}%`,
+                    top: `${crop.y * 100}%`,
+                    width: `${crop.w * 100}%`,
+                    height: `${crop.h * 100}%`,
+                  }}
+                  className="absolute border-2 border-emerald-400 pointer-events-none"
+                >
+                  {handles.map((h) => (
+                    <div
+                      key={h.id}
+                      onPointerDown={(e) => {
+                        const pt = getNormPt(e);
+                        startDrag(e, { kind: 'crop_handle', handle: h.id, startPt: pt, startCrop: crop });
+                      }}
+                      style={{ ...h.style, cursor: h.cursor }}
+                      className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 w-[44px] h-[44px] flex items-center justify-center"
+                    >
+                      <span className="w-3.5 h-3.5 rounded-full bg-emerald-400 border-2 border-slate-950 shadow" />
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         ) : (
           <div className="py-16 text-slate-300 text-sm">Loading photo…</div>
         )}
       </div>
 
-      {masks.length === 0 && (
-        <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700 cursor-pointer">
+      {/* On-device preview ready banner */}
+      {ocrState === 'done' && ocrResult?.ocrDraft && (
+        <div className="rounded-xl border border-emerald-200 bg-white p-3 flex items-center justify-between gap-2 text-xs">
+          <div>
+            <p className="font-semibold text-slate-900">
+              Read {ocrResult.ocrDraft.items.length} item{ocrResult.ocrDraft.items.length === 1 ? '' : 's'} on your device
+            </p>
+            <p className="text-slate-500">
+              {ocrResult.ocrDraft.warehouseId ? `Warehouse #${ocrResult.ocrDraft.warehouseId} · ` : ''}
+              No photo uploaded. Review &amp; fix any typos next.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {needsConfirmCheckbox && (
+        <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700 cursor-pointer min-h-[44px]">
           <input
             type="checkbox"
-            checked={confirmedNoMask}
+            checked={confirmedSafe}
             onChange={(e) => {
-              setConfirmedNoMask(e.target.checked);
+              setConfirmedSafe(e.target.checked);
               if (e.target.checked) setError(null);
             }}
             className="mt-0.5 rounded border-slate-300 w-4 h-4 shrink-0"
           />
           <span>
-            I checked that my membership #, barcode, card digits, and cashier name are cropped out or not visible in this photo.
+            I checked that Member #, card digits, DOB, and barcode are cropped out or blacked out before sending to {processorName}.
           </span>
         </label>
       )}
 
-      <div className="flex gap-3">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => {
-            if (masks.length > 0 && !window.confirm('Discard this photo and your blackout marks?')) return;
-            onCancel();
-          }}
-          className="flex-1 min-h-[48px] px-3 py-3 rounded-xl border border-slate-300 bg-white font-medium text-sm text-slate-700 disabled:opacity-50"
-        >
-          Different photo
-        </button>
-        <button
-          type="button"
-          onClick={handleConfirm}
-          disabled={!loaded || busy}
-          className="flex-1 min-h-[48px] px-3 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm disabled:opacity-50"
-        >
-          {busy ? 'Scanning…' : 'Scan redacted receipt'}
-        </button>
+      {/* Action buttons */}
+      <div className="space-y-2">
+        {ocrResult?.ocrDraft ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onUseLocalDraft(ocrResult.ocrDraft!)}
+            className="w-full min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm disabled:opacity-50"
+          >
+            Preview {ocrResult.ocrDraft.items.length} item{ocrResult.ocrDraft.items.length === 1 ? '' : 's'} (free, no upload)
+          </button>
+        ) : null}
+
+        <div className="flex gap-2.5">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (manualCount > 0 && !window.confirm('Discard this photo and your edits?')) return;
+              onCancel();
+            }}
+            className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-300 bg-white font-medium text-sm text-slate-700 disabled:opacity-50"
+          >
+            Different photo
+          </button>
+          <button
+            type="button"
+            onClick={exportRedactedJpeg}
+            disabled={!loaded || busy || ocrState === 'running'}
+            className={`flex-1 min-h-[46px] px-3 rounded-xl font-semibold text-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-50 ${
+              ocrResult?.ocrDraft
+                ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            {busy ? 'Scanning…' : aiScanReady ? 'AI scan redacted' : 'Scan redacted photo'}
+          </button>
+        </div>
+
+        <p className="text-[11px] text-slate-500 text-center">
+          On-device reading stays 100% private. Optional AI scan sends only the cropped &amp; blacked-out image to {processorName}. {trainingNotice}
+        </p>
       </div>
     </div>
   );

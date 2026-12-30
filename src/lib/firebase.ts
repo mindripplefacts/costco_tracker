@@ -2,7 +2,10 @@ import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   getAuth,
+  isSignInWithEmailLink,
   onAuthStateChanged,
+  sendSignInLinkToEmail,
+  signInWithEmailLink,
   signInWithPopup,
   signOut,
   type User,
@@ -16,6 +19,8 @@ const firebaseConfig = envConfig || defaultFirebaseConfig;
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+
+const EMAIL_FOR_LINK_KEY = 'costco_tracker_email_link_pending';
 
 export function normalizeLocalhostUrl(): string {
   const standaloneUrl = new URL(window.location.href);
@@ -43,7 +48,54 @@ export async function signInWithGoogle(): Promise<User> {
   return cred.user;
 }
 
+export async function sendEmailSignInLink(rawEmail: string): Promise<void> {
+  const email = rawEmail.trim();
+  const continueUrl = `${window.location.origin}/`;
+  await sendSignInLinkToEmail(auth, email, {
+    url: continueUrl,
+    handleCodeInApp: true,
+  });
+  try {
+    window.localStorage.setItem(EMAIL_FOR_LINK_KEY, email);
+  } catch {
+    // Safe fallback if storage is blocked
+  }
+}
+
+export function isEmailSignInCallback(): boolean {
+  try {
+    return isSignInWithEmailLink(auth, window.location.href);
+  } catch {
+    return false;
+  }
+}
+
+export function getSavedEmailForLink(): string {
+  try {
+    return window.localStorage.getItem(EMAIL_FOR_LINK_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export async function completeEmailSignInLink(email: string): Promise<User> {
+  const cred = await signInWithEmailLink(auth, email.trim(), window.location.href);
+  try {
+    window.localStorage.removeItem(EMAIL_FOR_LINK_KEY);
+  } catch {
+    // Ignore
+  }
+  // Remove Firebase oobCode parameters from URL bar cleanly
+  window.history.replaceState(null, '', '/');
+  return cred.user;
+}
+
 export async function signOutUser(): Promise<void> {
+  try {
+    window.localStorage.removeItem(EMAIL_FOR_LINK_KEY);
+  } catch {
+    // Ignore
+  }
   await signOut(auth);
 }
 
